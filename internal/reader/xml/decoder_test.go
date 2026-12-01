@@ -69,16 +69,96 @@ func TestXMLDocumentWithISO88591FileEncodingButUTF8Prolog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// TODO: detect actual encoding from bytes if not UTF-8 and convert to UTF-8 if needed.
-	// For now we just expect the invalid characters to be stripped out.
-	expectedTo := "Anas"
-	expectedFrom := "Jrgen"
+	// The document declares UTF-8 but contains Latin-1 bytes: they are
+	// recovered as Windows-1252 instead of being stripped out.
+	expectedTo := "Anaïs"
+	expectedFrom := "Jürgen"
 
 	if doc.To != expectedTo {
 		t.Errorf(`Incorrect "to" field, expected: %q, got: %q`, expectedTo, doc.To)
 	}
 	if doc.From != expectedFrom {
 		t.Errorf(`Incorrect "from" field, expected: %q, got: %q`, expectedFrom, doc.From)
+	}
+}
+
+func TestXMLDocumentWithMixedLatin1AndUTF8Content(t *testing.T) {
+	fp, err := os.Open("testdata/utf8_mixed_latin1.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fp.Close()
+
+	type myXMLDocument struct {
+		XMLName xml.Name `xml:"note"`
+		To      string   `xml:"to"`
+		From    string   `xml:"from"`
+		Subject string   `xml:"subject"`
+	}
+
+	var doc myXMLDocument
+
+	decoder := NewXMLDecoder(fp)
+	err = decoder.Decode(&doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stray Latin-1 bytes are recovered while genuine UTF-8 sequences are kept as-is.
+	if doc.To != "Anaïs" {
+		t.Errorf(`Incorrect "to" field, expected: %q, got: %q`, "Anaïs", doc.To)
+	}
+	if doc.From != "Jürgen" {
+		t.Errorf(`Incorrect "from" field, expected: %q, got: %q`, "Jürgen", doc.From)
+	}
+	if doc.Subject != "Café 中文" {
+		t.Errorf(`Incorrect "subject" field, expected: %q, got: %q`, "Café 中文", doc.Subject)
+	}
+}
+
+func TestXMLDocumentWithUTF8PrologAndUnrecoverableBytes(t *testing.T) {
+	type myxml struct {
+		XMLName xml.Name `xml:"rss"`
+		Title   string   `xml:"title"`
+	}
+
+	testCases := []struct {
+		name     string
+		title    string
+		expected string
+	}{
+		{
+			// Bytes undefined in Windows-1252 are dropped, not passed through as C1 controls.
+			name:     "undefined windows-1252 bytes",
+			title:    "A\x81B\x8dC\x8fD\x90E\x9dF",
+			expected: "ABCDEF",
+		},
+		{
+			// Illegal XML control characters are still filtered when recovery kicks in.
+			name:     "illegal control character with latin-1 byte",
+			title:    "Caf\xe9\x10",
+			expected: "Café",
+		},
+		{
+			// A valid UTF-8 document is left untouched.
+			name:     "valid UTF-8",
+			title:    "Café 中文 😀",
+			expected: "Café 中文 😀",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><title>` + tc.title + `</title></rss>`
+
+			var x myxml
+			if err := NewXMLDecoder(strings.NewReader(data)).Decode(&x); err != nil {
+				t.Fatal(err)
+			}
+			if x.Title != tc.expected {
+				t.Errorf("Incorrect entry title, expected: %q, got: %q", tc.expected, x.Title)
+			}
+		})
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/unicode"
 	"miniflux.app/v2/internal/reader/encoding"
 )
@@ -28,11 +29,11 @@ func NewXMLDecoder(data io.ReadSeeker) *xml.Decoder {
 	}
 
 	if hasUTF8XMLDeclaration(buffer.Bytes()) {
-		// TODO: detect actual encoding from bytes if not UTF-8 and convert to UTF-8 if needed.
-		// For now we just expect the invalid characters to be stripped out.
-
-		// Filter invalid chars now, since decoder.CharsetReader isn't called for utf-8 content
-		filteredBytes := filterValidXMLChars(buffer.Bytes())
+		// The document claims to be UTF-8, so decoder.CharsetReader isn't called.
+		// Recover bytes that are plainly not UTF-8 (usually Windows-1252/Latin-1
+		// content) instead of silently dropping them, then filter illegal XML
+		// characters.
+		filteredBytes := filterValidXMLChars(recoverInvalidUTF8Bytes(buffer.Bytes()))
 
 		decoder = xml.NewDecoder(bytes.NewReader(filteredBytes))
 	} else {
@@ -86,6 +87,39 @@ func charsetReaderFilterInvalidUtf8(charset string, input io.Reader) (io.Reader,
 	}
 	filteredBytes := filterValidXMLChars(rawData)
 	return bytes.NewReader(filteredBytes), nil
+}
+
+// recoverInvalidUTF8Bytes repairs documents that declare UTF-8 but contain
+// bytes that are not valid UTF-8, typically Windows-1252/Latin-1 content.
+//
+// Valid UTF-8 sequences are kept as-is. Each invalid byte is decoded as
+// Windows-1252 when it is defined there; bytes that are undefined in
+// Windows-1252 (0x81, 0x8D, 0x8F, 0x90, 0x9D) are dropped rather than passed
+// through as C1 control codes, so arbitrary corrupt bytes are not turned into
+// content unconditionally.
+func recoverInvalidUTF8Bytes(s []byte) []byte {
+	if utf8.Valid(s) {
+		return s
+	}
+
+	recovered := make([]byte, 0, len(s))
+	for i := 0; i < len(s); {
+		r, wid := utf8.DecodeRune(s[i:])
+		if r != utf8.RuneError {
+			recovered = append(recovered, s[i:i+wid]...)
+			i += wid
+			continue
+		}
+
+		// Bytes below 0x80 are always valid UTF-8, so the invalid byte is a
+		// high byte. Windows-1252 maps every defined high byte to a rune above
+		// U+009F; undefined ones decode to the C1 control code itself.
+		if mapped := charmap.Windows1252.DecodeByte(s[i]); mapped > 0x9F {
+			recovered = utf8.AppendRune(recovered, mapped)
+		}
+		i++
+	}
+	return recovered
 }
 
 // filterValidXMLChars filters inplace invalid XML characters.
