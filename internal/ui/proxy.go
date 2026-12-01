@@ -27,12 +27,6 @@ import (
 )
 
 func (h *handler) mediaProxy(w http.ResponseWriter, r *http.Request) {
-	// If we receive a "If-None-Match" header, we assume the media is already stored in browser cache.
-	if r.Header.Get("If-None-Match") != "" {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
 	encodedURL := request.RouteStringParam(r, "encodedURL")
 	if encodedURL == "" {
 		response.HTMLBadRequest(w, r, errors.New("no URL provided"))
@@ -159,7 +153,25 @@ func (h *handler) mediaProxy(w http.ResponseWriter, r *http.Request) {
 		filename = ""
 	}
 
-	response.NewBuilder(w, r).WithCaching(etag, 72*time.Hour, func(b *response.Builder) {
+	// The conditional request is evaluated by the caching builder against the
+	// ETag derived from the signed media URL. Range requests are excluded from
+	// that shortcut: they must keep their partial-content semantics (206 with
+	// Content-Range), and a matching If-None-Match must not turn them into a
+	// 304. Range revalidation uses If-Range semantics and is handled by the
+	// origin, which receives the original Range header forwarded above.
+	builderRequest := r
+	if r.Header.Get("Range") != "" {
+		builderRequest = r.Clone(r.Context())
+		builderRequest.Header.Del("If-None-Match")
+	}
+
+	// Set the untrusted-content CSP before entering WithCaching so that a
+	// conditional 304 (which does not run the callback below) still carries the
+	// same media security header as a full or partial response.
+	builder := response.NewBuilder(w, builderRequest).
+		WithHeader("Content-Security-Policy", response.ContentSecurityPolicyForUntrustedContent)
+
+	builder.WithCaching(etag, 72*time.Hour, func(b *response.Builder) {
 		b.WithStatus(resp.StatusCode)
 		b.WithHeader("Content-Security-Policy", response.ContentSecurityPolicyForUntrustedContent)
 		b.WithHeader("Content-Type", contentType)
