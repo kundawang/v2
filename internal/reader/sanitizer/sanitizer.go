@@ -162,7 +162,12 @@ type SanitizerOptions struct {
 }
 
 // SanitizeHTML takes raw HTML input and removes any disallowed tags and attributes.
-func SanitizeHTML(baseURL, rawHTML string, sanitizerOptions *SanitizerOptions) string {
+//
+// feedURL is the URL of the subscription feed the content comes from, and
+// baseURL is the URL of the web page the content was extracted from. Relative
+// URLs are resolved against baseURL, while both feedURL and baseURL are used
+// to detect outbound tracking parameters appended by the feed publisher.
+func SanitizeHTML(feedURL, baseURL, rawHTML string, sanitizerOptions *SanitizerOptions) string {
 	var buffer strings.Builder
 
 	// Educated guess about how big the sanitized HTML will be,
@@ -190,9 +195,10 @@ func SanitizeHTML(baseURL, rawHTML string, sanitizerOptions *SanitizerOptions) s
 	body := doc.FirstChild.FirstChild.NextSibling
 
 	// Errors are a non-issue, so they're handled in filterAndRenderHTML
+	parsedFeedURL, _ := url.Parse(feedURL)
 	parsedBaseUrl, _ := url.Parse(baseURL)
 	for c := body.FirstChild; c != nil; c = c.NextSibling {
-		if err := filterAndRenderHTML(&buffer, c, parsedBaseUrl, sanitizerOptions); err != nil {
+		if err := filterAndRenderHTML(&buffer, c, parsedFeedURL, parsedBaseUrl, sanitizerOptions); err != nil {
 			return ""
 		}
 	}
@@ -235,7 +241,7 @@ func findAllowedIframeSourceDomain(iframeSourceURL string) (string, bool) {
 	return "", false
 }
 
-func filterAndRenderHTML(buf *strings.Builder, n *html.Node, parsedBaseUrl *url.URL, sanitizerOptions *SanitizerOptions) error {
+func filterAndRenderHTML(buf *strings.Builder, n *html.Node, parsedFeedURL, parsedBaseUrl *url.URL, sanitizerOptions *SanitizerOptions) error {
 	if n == nil {
 		return nil
 	}
@@ -252,17 +258,17 @@ func filterAndRenderHTML(buf *strings.Builder, n *html.Node, parsedBaseUrl *url.
 		_, ok := allowedHTMLTagsAndAttributes[tag]
 		if !ok {
 			// The tag isn't allowed, but we're still interested in its content
-			return filterAndRenderHTMLChildren(buf, n, parsedBaseUrl, sanitizerOptions)
+			return filterAndRenderHTMLChildren(buf, n, parsedFeedURL, parsedBaseUrl, sanitizerOptions)
 		}
 
-		htmlAttributes, hasAllRequiredAttributes := sanitizeAttributes(parsedBaseUrl, tag, n.Attr, sanitizerOptions)
+		htmlAttributes, hasAllRequiredAttributes := sanitizeAttributes(parsedFeedURL, parsedBaseUrl, tag, n.Attr, sanitizerOptions)
 		if !hasAllRequiredAttributes {
 			if tag == "iframe" {
 				// A blocked iframe should not have its inner content rendered.
 				return nil
 			}
 			// The tag doesn't have every required attributes but we're still interested in its content
-			return filterAndRenderHTMLChildren(buf, n, parsedBaseUrl, sanitizerOptions)
+			return filterAndRenderHTMLChildren(buf, n, parsedFeedURL, parsedBaseUrl, sanitizerOptions)
 		}
 		buf.WriteByte('<')
 		buf.WriteString(n.Data)
@@ -278,7 +284,7 @@ func filterAndRenderHTML(buf *strings.Builder, n *html.Node, parsedBaseUrl *url.
 
 		if tag != "iframe" {
 			// iframes aren't allowed to have child nodes.
-			filterAndRenderHTMLChildren(buf, n, parsedBaseUrl, sanitizerOptions)
+			filterAndRenderHTMLChildren(buf, n, parsedFeedURL, parsedBaseUrl, sanitizerOptions)
 		}
 
 		buf.WriteString("</")
@@ -289,9 +295,9 @@ func filterAndRenderHTML(buf *strings.Builder, n *html.Node, parsedBaseUrl *url.
 	return nil
 }
 
-func filterAndRenderHTMLChildren(buf *strings.Builder, n *html.Node, parsedBaseUrl *url.URL, sanitizerOptions *SanitizerOptions) error {
+func filterAndRenderHTMLChildren(buf *strings.Builder, n *html.Node, parsedFeedURL, parsedBaseUrl *url.URL, sanitizerOptions *SanitizerOptions) error {
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if err := filterAndRenderHTML(buf, c, parsedBaseUrl, sanitizerOptions); err != nil {
+		if err := filterAndRenderHTML(buf, c, parsedFeedURL, parsedBaseUrl, sanitizerOptions); err != nil {
 			return err
 		}
 	}
@@ -454,7 +460,7 @@ func trackAttributes(s *mandatoryAttributesStruct, attributeName string) {
 	}
 }
 
-func sanitizeAttributes(parsedBaseUrl *url.URL, tagName string, attributes []html.Attribute, sanitizerOptions *SanitizerOptions) (string, bool) {
+func sanitizeAttributes(parsedFeedURL, parsedBaseUrl *url.URL, tagName string, attributes []html.Attribute, sanitizerOptions *SanitizerOptions) (string, bool) {
 	var htmlAttrs strings.Builder
 	// Rough estimate: most attributes are short; ~24 bytes (key + ="value") is
 	// a reasonable starting point. Avoids early grows for typical elements.
@@ -557,8 +563,7 @@ func sanitizeAttributes(parsedBaseUrl *url.URL, tagName string, attributes []htm
 				// is no query string to clean, which is common for <img>.
 				if strings.IndexByte(value, '?') >= 0 {
 					parsedValueUrl, _ := url.Parse(value)
-					// TODO use feedURL instead of baseURL twice.
-					if cleanedURL, err := urlcleaner.RemoveTrackingParameters(parsedBaseUrl, parsedBaseUrl, parsedValueUrl); err == nil {
+					if cleanedURL, err := urlcleaner.RemoveTrackingParameters(parsedFeedURL, parsedBaseUrl, parsedValueUrl); err == nil {
 						value = cleanedURL
 					}
 				}

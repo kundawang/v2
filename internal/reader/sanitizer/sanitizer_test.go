@@ -15,7 +15,13 @@ import (
 )
 
 func sanitizeHTMLWithDefaultOptions(baseURL, rawHTML string) string {
-	return SanitizeHTML(baseURL, rawHTML, &SanitizerOptions{
+	return SanitizeHTML(baseURL, baseURL, rawHTML, &SanitizerOptions{
+		OpenLinksInNewTab: true,
+	})
+}
+
+func sanitizeHTMLWithFeedAndBaseURL(feedURL, baseURL, rawHTML string) string {
+	return SanitizeHTML(feedURL, baseURL, rawHTML, &SanitizerOptions{
 		OpenLinksInNewTab: true,
 	})
 }
@@ -550,7 +556,7 @@ func TestIFrameWithReferrerPolicy(t *testing.T) {
 func TestLinkWithTarget(t *testing.T) {
 	input := `<p>This link is <a href="http://example.org/index.html">an anchor</a></p>`
 	expected := `<p>This link is <a href="http://example.org/index.html" rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank">an anchor</a></p>`
-	output := SanitizeHTML("http://example.org/", input, &SanitizerOptions{OpenLinksInNewTab: true})
+	output := SanitizeHTML("http://example.org/", "http://example.org/", input, &SanitizerOptions{OpenLinksInNewTab: true})
 
 	if expected != output {
 		t.Errorf(`Wrong output: "%s" != "%s"`, expected, output)
@@ -560,7 +566,7 @@ func TestLinkWithTarget(t *testing.T) {
 func TestLinkWithNoTarget(t *testing.T) {
 	input := `<p>This link is <a href="http://example.org/index.html">an anchor</a></p>`
 	expected := `<p>This link is <a href="http://example.org/index.html" rel="noopener noreferrer" referrerpolicy="no-referrer">an anchor</a></p>`
-	output := SanitizeHTML("http://example.org/", input, &SanitizerOptions{OpenLinksInNewTab: false})
+	output := SanitizeHTML("http://example.org/", "http://example.org/", input, &SanitizerOptions{OpenLinksInNewTab: false})
 
 	if expected != output {
 		t.Errorf(`Wrong output: "%s" != "%s"`, expected, output)
@@ -750,6 +756,56 @@ func TestImageSrcWithTrackers(t *testing.T) {
 	input := `<p>This image has trackers <img src="https://example.org/?id=123&utm_source=newsletter&utm_medium=email&fbclid=abc123"></p>`
 	expected := `<p>This image has trackers <img src="https://example.org/?id=123" loading="lazy"></p>`
 	output := sanitizeHTMLWithDefaultOptions("http://example.org/", input)
+
+	if expected != output {
+		t.Errorf(`Wrong output: "%s" != "%s"`, expected, output)
+	}
+}
+
+func TestOutboundRefParameterWithDifferentFeedAndSiteHosts(t *testing.T) {
+	// The feed is hosted on feeds.example.com while the article web page is
+	// hosted on blog.example.com. The feed publisher appends ref=feeds.example.com
+	// to outbound links: it must be removed even though it doesn't match the
+	// web page base URL. A ref matching the site hostname must be removed too.
+	input := `<p><a href="https://other.example.net/article?ref=feeds.example.com">first</a> and <a href="https://other.example.net/page?ref=blog.example.com">second</a></p>`
+	expected := `<p><a href="https://other.example.net/article" rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank">first</a> and <a href="https://other.example.net/page" rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank">second</a></p>`
+	output := sanitizeHTMLWithFeedAndBaseURL("https://feeds.example.com/feed.xml", "https://blog.example.com/post", input)
+
+	if expected != output {
+		t.Errorf(`Wrong output: "%s" != "%s"`, expected, output)
+	}
+}
+
+func TestOutboundRefParameterOnRelativeLink(t *testing.T) {
+	// Relative links are resolved against the web page base URL, and the
+	// outbound ref parameter appended by the feed is removed afterwards.
+	input := `<p><a href="/other-post?ref=feeds.example.com">relative</a></p>`
+	expected := `<p><a href="https://blog.example.com/other-post" rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank">relative</a></p>`
+	output := sanitizeHTMLWithFeedAndBaseURL("https://feeds.example.com/feed.xml", "https://blog.example.com/post", input)
+
+	if expected != output {
+		t.Errorf(`Wrong output: "%s" != "%s"`, expected, output)
+	}
+}
+
+func TestRegularRefParameterIsKept(t *testing.T) {
+	// A ref parameter that is neither the feed hostname nor the site hostname
+	// is a regular parameter and must not be removed.
+	input := `<p><a href="https://other.example.net/article?ref=newsletter&id=42">link</a></p>`
+	expected := `<p><a href="https://other.example.net/article?ref=newsletter&amp;id=42" rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank">link</a></p>`
+	output := sanitizeHTMLWithFeedAndBaseURL("https://feeds.example.com/feed.xml", "https://blog.example.com/post", input)
+
+	if expected != output {
+		t.Errorf(`Wrong output: "%s" != "%s"`, expected, output)
+	}
+}
+
+func TestCrossSiteImageIsKept(t *testing.T) {
+	// Images hosted on another domain are legitimate content and must be kept,
+	// including their regular query parameters.
+	input := `<p><img src="https://cdn.example.net/picture.png?ref=newsletter" alt="picture"></p>`
+	expected := `<p><img src="https://cdn.example.net/picture.png?ref=newsletter" alt="picture" loading="lazy"></p>`
+	output := sanitizeHTMLWithFeedAndBaseURL("https://feeds.example.com/feed.xml", "https://blog.example.com/post", input)
 
 	if expected != output {
 		t.Errorf(`Wrong output: "%s" != "%s"`, expected, output)
