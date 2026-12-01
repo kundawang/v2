@@ -40,7 +40,10 @@ func TestCheckAndSimplifyTags(t *testing.T) {
 		{"add kept-unread and remove read", []Stream{keptUnread}, []Stream{read}, map[StreamType]bool{ReadStream: false}},
 		{"add read and starred", []Stream{read, starred}, nil, map[StreamType]bool{ReadStream: true, StarredStream: true}},
 		{"add read and remove starred", []Stream{read}, []Stream{starred}, map[StreamType]bool{ReadStream: true, StarredStream: false}},
-		{"like and broadcast are ignored", []Stream{like, broadcast}, []Stream{like, broadcast}, map[StreamType]bool{}},
+		{"add like", []Stream{like}, nil, map[StreamType]bool{LikeStream: true}},
+		{"remove like", nil, []Stream{like}, map[StreamType]bool{LikeStream: false}},
+		{"add like and starred", []Stream{like, starred}, nil, map[StreamType]bool{LikeStream: true, StarredStream: true}},
+		{"broadcast is ignored", []Stream{broadcast}, []Stream{broadcast}, map[StreamType]bool{}},
 	}
 
 	for _, scenario := range scenarios {
@@ -60,6 +63,7 @@ func TestCheckAndSimplifyTagsRejectsConflicts(t *testing.T) {
 	read := Stream{Type: ReadStream}
 	keptUnread := Stream{Type: KeptUnreadStream}
 	starred := Stream{Type: StarredStream}
+	like := Stream{Type: LikeStream}
 
 	scenarios := []struct {
 		name   string
@@ -73,6 +77,7 @@ func TestCheckAndSimplifyTagsRejectsConflicts(t *testing.T) {
 		{"remove read and kept-unread", nil, []Stream{read, keptUnread}},
 		{"remove kept-unread and read", nil, []Stream{keptUnread, read}},
 		{"add and remove starred", []Stream{starred}, []Stream{starred}},
+		{"add and remove like", []Stream{like}, []Stream{like}},
 	}
 
 	for _, scenario := range scenarios {

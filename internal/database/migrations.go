@@ -1590,4 +1590,15 @@ var migrations = [...]func(tx *sql.Tx) error{
 		_, err = tx.Exec(sql)
 		return err
 	},
+	func(tx *sql.Tx) (err error) {
+		// Entries belong to a single user, so this column holds the like state
+		// of each entry for its owner, independently of the starred state.
+		// The index serves the Google Reader like stream, which filters by
+		// user and liked state and sorts by publication date.
+		_, err = tx.Exec(`
+			ALTER TABLE entries ADD COLUMN liked bool not null default false;
+			CREATE INDEX entries_user_liked_published_idx ON entries (user_id, liked, published_at);
+		`)
+		return err
+	},
 }

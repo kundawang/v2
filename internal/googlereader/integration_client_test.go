@@ -20,6 +20,7 @@ const (
 	readStream        = "user/-/state/com.google/read"
 	starredStream     = "user/-/state/com.google/starred"
 	keptUnreadStream  = "user/-/state/com.google/kept-unread"
+	likeStream        = "user/-/state/com.google/like"
 )
 
 func feedStream(feedID int64) string {

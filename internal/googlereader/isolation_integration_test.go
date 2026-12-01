@@ -43,6 +43,7 @@ func TestUsersCannotReadOtherUsersData(t *testing.T) {
 	}{
 		{"item IDs of the reading list", readingListStream},
 		{"item IDs of the feed", feedStream(feedID)},
+		{"item IDs of the like stream", likeStream},
 	}
 
 	for _, scenario := range streams {
@@ -91,6 +92,15 @@ func TestUsersCannotChangeOtherUsersData(t *testing.T) {
 	owner, feedID, entries := newOwnerWithPrivateFeed(t)
 	intruder := newTestUser(t)
 
+	// The owner likes the entries, then the intruder tries to read or change them.
+	entryIDs := make([]int64, 0, len(entries))
+	for _, entry := range entries {
+		entryIDs = append(entryIDs, entry.ID)
+	}
+	if err := owner.setLiked(t, entryIDs, true); err != nil {
+		t.Fatal(err)
+	}
+
 	// The requests either succeed without changing anything, or fail as if the data did not exist.
 	scenarios := []struct {
 		name           string
@@ -98,7 +108,8 @@ func TestUsersCannotChangeOtherUsersData(t *testing.T) {
 		form           url.Values
 		expectedStatus int
 	}{
-		{"mark the items as read and starred", "/reader/api/0/edit-tag", url.Values{"i": decimalItemIDs(entries), "a": {readStream, starredStream}}, http.StatusOK},
+		{"mark the items as read, starred and liked", "/reader/api/0/edit-tag", url.Values{"i": decimalItemIDs(entries), "a": {readStream, starredStream, likeStream}}, http.StatusOK},
+		{"unlike the items", "/reader/api/0/edit-tag", url.Values{"i": decimalItemIDs(entries), "r": {likeStream}}, http.StatusOK},
 		{"mark the feed as read", "/reader/api/0/mark-all-as-read", url.Values{"s": {feedStream(feedID)}}, http.StatusNotFound},
 		{"mark the label as read", "/reader/api/0/mark-all-as-read", url.Values{"s": {labelStream("Private")}}, http.StatusNotFound},
 		{"rename the feed", "/reader/api/0/subscription/edit", url.Values{"ac": {"edit"}, "s": {feedStream(feedID)}, "t": {"Stolen"}}, http.StatusBadRequest},
@@ -127,6 +138,12 @@ func TestUsersCannotChangeOtherUsersData(t *testing.T) {
 		if entry.Status != miniflux.EntryStatusUnread || entry.Starred {
 			t.Errorf(`Expected entry %d to be unchanged, got %s with starred=%v`, entry.ID, entry.Status, entry.Starred)
 		}
+	}
+	if liked := owner.likedItemIDs(t); len(liked) != len(entries) {
+		t.Errorf(`Expected the owner's liked entries to be unchanged, got %v`, liked)
+	}
+	if liked := intruder.likedItemIDs(t); len(liked) != 0 {
+		t.Errorf(`Expected the intruder to have no liked entry, got %v`, liked)
 	}
 
 	if titles := categoryTitles(t, owner); !slices.Equal(titles, []string{"All", "Private"}) {

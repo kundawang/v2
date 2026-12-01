@@ -74,6 +74,16 @@ func (e *EntryQueryBuilder) WithStarred(starred bool) *EntryQueryBuilder {
 	return e
 }
 
+// WithLiked adds liked filter.
+func (e *EntryQueryBuilder) WithLiked(liked bool) *EntryQueryBuilder {
+	if liked {
+		e.conditions = append(e.conditions, "e.liked is true")
+	} else {
+		e.conditions = append(e.conditions, "e.liked is false")
+	}
+	return e
+}
+
 // BeforeChangedDate adds a condition < changed_at
 func (e *EntryQueryBuilder) BeforeChangedDate(date time.Time) *EntryQueryBuilder {
 	e.conditions = append(e.conditions, "e.changed_at < $"+strconv.Itoa(len(e.args)+1))
@@ -330,6 +340,7 @@ func (e *EntryQueryBuilder) fetchEntries(withCount bool) (model.Entries, int, er
 			` + e.contentColumn() + `,
 			e.status,
 			e.starred,
+			e.liked,
 			e.reading_time,
 			e.created_at,
 			e.changed_at,
@@ -402,6 +413,7 @@ func (e *EntryQueryBuilder) fetchEntries(withCount bool) (model.Entries, int, er
 			&entry.Content,
 			&entry.Status,
 			&entry.Starred,
+			&entry.Liked,
 			&entry.ReadingTime,
 			&entry.CreatedAt,
 			&entry.ChangedAt,

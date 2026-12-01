@@ -380,6 +380,7 @@ func (s *Storage) ArchiveEntries(status string, interval time.Duration, limit in
 			WHERE
 				status=$1 AND
 				starred is false AND
+				liked is false AND
 				share_code='' AND
 				created_at < now() - $2::interval
 			ORDER BY created_at ASC
@@ -466,6 +467,18 @@ func (s *Storage) SetEntriesStarredState(userID int64, entryIDs []int64, starred
 	return nil
 }
 
+// SetEntriesLikedState updates the liked state for the given list of entries.
+// Entries that already have the requested state are left untouched, so repeated
+// requests are idempotent and do not update changed_at.
+func (s *Storage) SetEntriesLikedState(userID int64, entryIDs []int64, liked bool) error {
+	query := `UPDATE entries SET liked=$1, changed_at=now() WHERE user_id=$2 AND id=ANY($3) AND liked <> $1`
+	if _, err := s.db.Exec(query, liked, userID, pq.Array(entryIDs)); err != nil {
+		return fmt.Errorf(`store: unable to update the liked state %v: %v`, entryIDs, err)
+	}
+
+	return nil
+}
+
 // ToggleStarred toggles entry starred value.
 func (s *Storage) ToggleStarred(userID int64, entryID int64) error {
 	query := `UPDATE entries SET starred = NOT starred, changed_at=now() WHERE user_id=$1 AND id=$2`
@@ -486,12 +499,12 @@ func (s *Storage) ToggleStarred(userID int64, entryID int64) error {
 	return nil
 }
 
-// FlushHistory deletes all read entries (non-starred, non-shared) and records tombstones to prevent re-ingestion.
+// FlushHistory deletes all read entries (non-starred, non-liked, non-shared) and records tombstones to prevent re-ingestion.
 func (s *Storage) FlushHistory(userID int64) error {
 	query := `
 		WITH deleted AS (
 			DELETE FROM entries
-			WHERE user_id=$1 AND status=$2 AND starred is false AND share_code=''
+			WHERE user_id=$1 AND status=$2 AND starred is false AND liked is false AND share_code=''
 			RETURNING feed_id, hash
 		)
 		INSERT INTO entry_tombstones (feed_id, hash)

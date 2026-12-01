@@ -30,6 +30,9 @@ func TestStreamItemIDsEndpoint(t *testing.T) {
 	if err := user.rest.UpdateEntriesStarred([]int64{entries[2].ID}, true); err != nil {
 		t.Fatal(err)
 	}
+	if err := user.setLiked(t, []int64{entries[1].ID}, true); err != nil {
+		t.Fatal(err)
+	}
 
 	allEntries := append(slices.Clone(entries), otherEntries...)
 	secondDay := time.Date(2025, time.January, 2, 0, 0, 0, 0, time.UTC)
@@ -46,13 +49,16 @@ func TestStreamItemIDsEndpoint(t *testing.T) {
 		{"feed oldest first", url.Values{"s": {feedStream(feedID)}, "r": {"o"}}, entries, false},
 		{"feed without read items", url.Values{"s": {feedStream(feedID)}, "xt": {readStream}}, miniflux.Entries{entries[2], entries[1]}, false},
 		{"feed without starred items", url.Values{"s": {feedStream(feedID)}, "xt": {starredStream}}, miniflux.Entries{entries[1], entries[0]}, false},
+		{"feed without liked items", url.Values{"s": {feedStream(feedID)}, "xt": {likeStream}}, miniflux.Entries{entries[2], entries[0]}, false},
 		{"feed with only read items", url.Values{"s": {feedStream(feedID)}, "it": {readStream}}, miniflux.Entries{entries[0]}, false},
 		{"feed with only starred items", url.Values{"s": {feedStream(feedID)}, "it": {starredStream}}, miniflux.Entries{entries[2]}, false},
+		{"feed with only liked items", url.Values{"s": {feedStream(feedID)}, "it": {likeStream}}, miniflux.Entries{entries[1]}, false},
 		{"feed with an unsupported filter", url.Values{"s": {feedStream(feedID)}, "it": {labelStream("All")}}, miniflux.Entries{entries[2], entries[1], entries[0]}, false},
 		{"reading list", url.Values{"s": {readingListStream}}, allEntries, true},
 		{"reading list without read items", url.Values{"s": {readingListStream}, "xt": {readStream}}, allEntries[1:], true},
 		{"reading list without read or starred items", url.Values{"s": {readingListStream}, "xt": {readStream, starredStream}}, append(miniflux.Entries{entries[1]}, otherEntries...), true},
 		{"reading list with only starred items", url.Values{"s": {readingListStream}, "it": {starredStream}}, miniflux.Entries{entries[2]}, false},
+		{"reading list with only liked items", url.Values{"s": {readingListStream}, "it": {likeStream}}, miniflux.Entries{entries[1]}, false},
 		{"reading list published during the second day", url.Values{
 			"s":  {readingListStream},
 			"ot": {strconv.FormatInt(secondDay.Unix(), 10)},
@@ -61,6 +67,10 @@ func TestStreamItemIDsEndpoint(t *testing.T) {
 		{"starred", url.Values{"s": {starredStream}}, miniflux.Entries{entries[2]}, false},
 		{"starred with the user ID", url.Values{"s": {fmt.Sprintf("user/%d/state/com.google/starred", user.id)}}, miniflux.Entries{entries[2]}, false},
 		{"starred with only read items", url.Values{"s": {starredStream}, "it": {readStream}}, miniflux.Entries{}, false},
+		{"like", url.Values{"s": {likeStream}}, miniflux.Entries{entries[1]}, false},
+		{"like with the user ID", url.Values{"s": {fmt.Sprintf("user/%d/state/com.google/like", user.id)}}, miniflux.Entries{entries[1]}, false},
+		{"like with only read items", url.Values{"s": {likeStream}, "it": {readStream}}, miniflux.Entries{}, false},
+		{"like with only starred items", url.Values{"s": {likeStream}, "it": {starredStream}}, miniflux.Entries{}, false},
 		{"read", url.Values{"s": {readStream}}, miniflux.Entries{entries[0]}, false},
 		{"read with only starred items", url.Values{"s": {readStream}, "it": {starredStream}}, miniflux.Entries{}, false},
 	}
@@ -170,6 +180,9 @@ func TestStreamItemContentsEndpoint(t *testing.T) {
 	if err := user.rest.UpdateEntriesStarred([]int64{entries[1].ID}, true); err != nil {
 		t.Fatal(err)
 	}
+	if err := user.setLiked(t, []int64{entries[2].ID}, true); err != nil {
+		t.Fatal(err)
+	}
 
 	// Clients send item IDs in decimal, in the long form, or as 16 hexadecimal digits.
 	var result itemContentsResult
@@ -189,7 +202,7 @@ func TestStreamItemContentsEndpoint(t *testing.T) {
 	expectedCategories := [][]string{
 		{readingList, label, userPrefix + "state/com.google/read"},
 		{readingList, label, userPrefix + "state/com.google/starred"},
-		{readingList, label},
+		{readingList, label, userPrefix + "state/com.google/like"},
 	}
 	expectedEnclosures := [][]itemEnclosureResult{
 		{},

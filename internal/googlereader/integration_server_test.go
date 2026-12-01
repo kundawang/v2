@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"os"
+	"strconv"
 	"testing"
 
 	miniflux "miniflux.app/v2/client"
@@ -165,4 +166,40 @@ func feedEntries(t *testing.T, user *testUser, feedID int64) miniflux.Entries {
 		t.Fatalf(`Expected %d entries, got %d`, servertest.EntryCount, len(result.Entries))
 	}
 	return result.Entries
+}
+
+// setLiked changes the liked state directly in the store, since no REST endpoint sets it.
+func (user *testUser) setLiked(t *testing.T, entryIDs []int64, liked bool) error {
+	t.Helper()
+
+	return requireTestServer(t).Store.SetEntriesLikedState(user.id, entryIDs, liked)
+}
+
+// likedItemIDs returns the entry IDs of the like stream, following the pagination.
+func (user *testUser) likedItemIDs(t *testing.T) []int64 {
+	t.Helper()
+
+	var ids []int64
+	continuation := ""
+	for {
+		query := url.Values{"s": {likeStream}}
+		if continuation != "" {
+			query.Set("c", continuation)
+		}
+
+		var result itemIDsResult
+		user.reader.getJSON(t, "/reader/api/0/stream/items/ids", query, &result)
+		for _, rawID := range result.ids() {
+			entryID, err := strconv.ParseInt(rawID, 10, 64)
+			if err != nil {
+				t.Fatalf(`Unable to parse item ID %q: %v`, rawID, err)
+			}
+			ids = append(ids, entryID)
+		}
+
+		if result.Continuation == "" {
+			return ids
+		}
+		continuation = result.Continuation
+	}
 }

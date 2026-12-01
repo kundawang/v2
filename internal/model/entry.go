@@ -45,6 +45,10 @@ type Entry struct {
 	Enclosures  EnclosureList `json:"enclosures"`
 	Feed        *Feed         `json:"feed,omitempty"`
 	Tags        []string      `json:"tags"`
+
+	// Liked is the per-user Google Reader like state. It is intentionally not
+	// exposed through the REST API JSON, which keeps its existing format.
+	Liked bool `json:"-"`
 }
 
 func NewEntry() *Entry {

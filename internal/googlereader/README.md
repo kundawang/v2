@@ -379,7 +379,7 @@ Successful requests return plain text `OK`.
 
 ### `POST /reader/api/0/edit-tag`
 
-Marks entries read or unread and starred or unstarred.
+Marks entries read or unread, starred or unstarred, and liked or unliked.
 
 Form parameters:
 
@@ -396,13 +396,18 @@ Supported tag semantics:
 - remove `user/.../state/com.google/kept-unread`: mark read
 - add `user/.../state/com.google/starred`: star
 - remove `user/.../state/com.google/starred`: unstar
+- add `user/.../state/com.google/like`: like
+- remove `user/.../state/com.google/like`: unlike
 
 Special cases:
 
 - `read` and `kept-unread` cannot be combined in conflicting ways in the same request
 - `starred` cannot be present in both add and remove
-- `broadcast` and `like` are recognized but ignored
+- `like` cannot be present in both add and remove
+- `broadcast` is recognized but ignored
 - unsupported tag types cause an error
+- adding a state that the entries already have, or removing one they do not have, is a no-op, so repeated requests are idempotent
+- item IDs that do not belong to the authenticated user are silently ignored
 
 Successful requests return plain text `OK`.
 
@@ -423,12 +428,13 @@ Optional query parameters:
 - `ot`: only items published after this Unix timestamp in seconds
 - `nt`: only items published before this Unix timestamp in seconds
 - `xt`: repeated exclude target stream
-- `it`: repeated filter target stream, parsed but currently ignored
+- `it`: repeated filter target stream
 
 Supported `s` values:
 
 - `user/.../state/com.google/reading-list`
 - `user/.../state/com.google/starred`
+- `user/.../state/com.google/like`
 - `user/.../state/com.google/read`
 - `feed/<numeric_feed_id>`
 
@@ -436,7 +442,9 @@ Notes:
 
 - exactly one `s` value is expected
 - label streams are not supported here
+- `it` and `xt` accept the `read`, `starred` and `like` streams; other streams are logged and ignored
 - when `xt` contains the `read` stream, `reading-list` and `feed/<id>` behave as unread-only queries
+- the `like` stream contains only the entries the authenticated user liked
 - if `n` is omitted, or is above 10000 or non-positive, 10000 items are returned at most
 - clients must follow `continuation` to retrieve the remaining items
 - `continuation` is a numeric offset encoded as a JSON string, not an opaque token
@@ -497,7 +505,8 @@ Response shape:
       "categories": [
         "user/1/state/com.google/reading-list",
         "user/1/label/Tech",
-        "user/1/state/com.google/starred"
+        "user/1/state/com.google/starred",
+        "user/1/state/com.google/like"
       ],
       "title": "Example entry",
       "crawlTimeMsec": "1710000000123",
@@ -586,7 +595,8 @@ These differences are important for client authors:
 - feed stream IDs are numeric in read responses, but `ac=subscribe` expects `feed/<absolute_feed_url>`
 - `stream/items/ids` returns decimal entry IDs, while `stream/items/contents` returns long-form Google Reader item IDs
 - pagination uses `c` as a numeric SQL offset, not an opaque continuation token
-- `it` filter targets are parsed but currently ignored
+- `it` filter targets are supported for the `read`, `starred` and `like` streams; other streams are ignored
+- the `like` state is stored per user by Miniflux; it is separate from `starred`
 - `tag/list` returns only `starred` and user labels
 - API auth failures under `/reader/api/0/*` return plain text `401 Unauthorized`, not JSON
 - unknown `/reader/api/0/*` endpoints return `[]` with `200`, not `404`

@@ -24,21 +24,28 @@ func TestEditTagEndpoint(t *testing.T) {
 		name            string
 		initialStatus   string
 		initialStarred  bool
+		initialLiked    bool
 		form            url.Values
 		expectedStatus  string
 		expectedStarred bool
+		expectedLiked   bool
 	}{
-		{"add read", unread, false, url.Values{"a": {readStream}}, read, false},
-		{"remove read", read, false, url.Values{"r": {readStream}}, unread, false},
-		{"add kept-unread", read, false, url.Values{"a": {keptUnreadStream}}, unread, false},
-		{"remove kept-unread", unread, false, url.Values{"r": {keptUnreadStream}}, read, false},
-		{"add read and remove kept-unread", unread, false, url.Values{"a": {readStream}, "r": {keptUnreadStream}}, read, false},
-		{"add kept-unread and remove read", read, false, url.Values{"a": {keptUnreadStream}, "r": {readStream}}, unread, false},
-		{"add starred", unread, false, url.Values{"a": {starredStream}}, unread, true},
-		{"remove starred", unread, true, url.Values{"r": {starredStream}}, unread, false},
-		{"add read and starred", unread, false, url.Values{"a": {readStream, starredStream}}, read, true},
-		{"add read and remove starred", unread, true, url.Values{"a": {readStream}, "r": {starredStream}}, read, false},
-		{"like and broadcast are ignored", unread, false, url.Values{"a": {"user/-/state/com.google/like", "user/-/state/com.google/broadcast"}}, unread, false},
+		{"add read", unread, false, false, url.Values{"a": {readStream}}, read, false, false},
+		{"remove read", read, false, false, url.Values{"r": {readStream}}, unread, false, false},
+		{"add kept-unread", read, false, false, url.Values{"a": {keptUnreadStream}}, unread, false, false},
+		{"remove kept-unread", unread, false, false, url.Values{"r": {keptUnreadStream}}, read, false, false},
+		{"add read and remove kept-unread", unread, false, false, url.Values{"a": {readStream}, "r": {keptUnreadStream}}, read, false, false},
+		{"add kept-unread and remove read", read, false, false, url.Values{"a": {keptUnreadStream}, "r": {readStream}}, unread, false, false},
+		{"add starred", unread, false, false, url.Values{"a": {starredStream}}, unread, true, false},
+		{"remove starred", unread, true, false, url.Values{"r": {starredStream}}, unread, false, false},
+		{"add read and starred", unread, false, false, url.Values{"a": {readStream, starredStream}}, read, true, false},
+		{"add read and remove starred", unread, true, false, url.Values{"a": {readStream}, "r": {starredStream}}, read, false, false},
+		{"add like", unread, false, false, url.Values{"a": {likeStream}}, unread, false, true},
+		{"remove like", unread, false, true, url.Values{"r": {likeStream}}, unread, false, false},
+		{"add like twice is idempotent", unread, false, true, url.Values{"a": {likeStream}}, unread, false, true},
+		{"remove like twice is idempotent", unread, false, false, url.Values{"r": {likeStream}}, unread, false, false},
+		{"add read, starred and like", unread, false, false, url.Values{"a": {readStream, starredStream, likeStream}}, read, true, true},
+		{"broadcast is ignored", unread, false, false, url.Values{"a": {"user/-/state/com.google/broadcast"}}, unread, false, false},
 	}
 
 	for _, scenario := range scenarios {
@@ -59,6 +66,11 @@ func TestEditTagEndpoint(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if scenario.initialLiked {
+				if err := user.setLiked(t, targetIDs, true); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			form := url.Values{"i": {strconv.FormatInt(entries[0].ID, 10), longItemID(entries[1].ID)}}
 			for key, list := range scenario.form {
@@ -75,7 +87,45 @@ func TestEditTagEndpoint(t *testing.T) {
 			if entries[2].Status != unread || entries[2].Starred {
 				t.Errorf(`Expected the entry not listed in the request to be unchanged, got %s with starred=%v`, entries[2].Status, entries[2].Starred)
 			}
+
+			// The like state is reported by the like stream, which the REST API cannot set.
+			liked := user.likedItemIDs(t)
+			if scenario.expectedLiked {
+				for _, entry := range entries[:2] {
+					if !slices.Contains(liked, entry.ID) {
+						t.Errorf(`Expected entry %d to be liked, got %v`, entry.ID, liked)
+					}
+				}
+			} else if len(liked) != 0 {
+				t.Errorf(`Expected no liked entry, got %v`, liked)
+			}
 		})
+	}
+}
+
+// TestEditTagLikesRejectsInvalidRequests checks that a like tag is validated like the other tags.
+func TestEditTagLikesRejectsInvalidRequests(t *testing.T) {
+	user := newTestUser(t)
+	_, entries := subscribeToFixture(t, user)
+	itemID := strconv.FormatInt(entries[0].ID, 10)
+
+	scenarios := []struct {
+		name string
+		form url.Values
+	}{
+		{"add and remove like", url.Values{"i": {itemID}, "a": {likeStream}, "r": {likeStream}}},
+		{"add read and like then remove like", url.Values{"i": {itemID}, "a": {readStream, likeStream}, "r": {likeStream}}},
+	}
+
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			status, body := user.reader.post(t, "/reader/api/0/edit-tag", scenario.form)
+			requireStatus(t, status, body, http.StatusBadRequest)
+		})
+	}
+
+	if liked := user.likedItemIDs(t); len(liked) != 0 {
+		t.Errorf(`Expected no liked entry, got %v`, liked)
 	}
 }
 

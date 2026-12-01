@@ -51,21 +51,21 @@ func newEntryQueryTestStorage(t *testing.T) *Storage {
 			(14, 1, 30, 'Visible feed in hidden category', 'https://example.org/14', 'https://example.org', false),
 			(15, 1, 30, 'Hidden feed in hidden category', 'https://example.org/15', 'https://example.org', true),
 			(16, 2, 40, 'Other feed', 'https://example.org/16', 'https://example.org', false);
-		INSERT INTO entries (id, user_id, feed_id, hash, title, url, author, content, status, starred,
+		INSERT INTO entries (id, user_id, feed_id, hash, title, url, author, content, status, starred, liked,
 			published_at, created_at, changed_at, document_vectors, tags) VALUES
-			(1, 1, 11, '1', 'Zulu entry', 'https://example.org/1', 'Bravo', 'shared content', 'unread', false,
+			(1, 1, 11, '1', 'Zulu entry', 'https://example.org/1', 'Bravo', 'shared content', 'unread', false, false,
 				'2025-01-03', '2025-01-02', '2025-01-04', to_tsvector('shared'), ARRAY['one', 'two']),
-			(2, 1, 12, '2', 'Alpha entry', 'https://example.org/2', 'Charlie', 'shared content', 'read', true,
+			(2, 1, 12, '2', 'Alpha entry', 'https://example.org/2', 'Charlie', 'shared content', 'read', true, true,
 				'2025-01-01', '2025-01-03', '2025-01-02', to_tsvector('shared'), ARRAY['one']),
-			(3, 1, 11, '3', 'Alpha entry', 'https://example.org/3', 'Alpha', 'shared content', 'unread', false,
+			(3, 1, 11, '3', 'Alpha entry', 'https://example.org/3', 'Alpha', 'shared content', 'unread', false, true,
 				'2025-01-02', '2025-01-01', '2025-01-03', to_tsvector('shared'), ARRAY['one', 'two']),
-			(4, 1, 13, '4', 'Hidden feed entry', 'https://example.org/4', '', '', 'unread', true,
+			(4, 1, 13, '4', 'Hidden feed entry', 'https://example.org/4', '', '', 'unread', true, false,
 				'2025-01-01', '2025-01-01', '2025-01-01', to_tsvector('hidden'), ARRAY[]::text[]),
-			(5, 1, 14, '5', 'Hidden category entry', 'https://example.org/5', '', '', 'read', false,
+			(5, 1, 14, '5', 'Hidden category entry', 'https://example.org/5', '', '', 'read', false, true,
 				'2025-01-01', '2025-01-01', '2025-01-01', to_tsvector('hidden'), ARRAY[]::text[]),
-			(6, 1, 15, '6', 'Both hidden entry', 'https://example.org/6', '', '', 'unread', false,
+			(6, 1, 15, '6', 'Both hidden entry', 'https://example.org/6', '', '', 'unread', false, false,
 				'2025-01-01', '2025-01-01', '2025-01-01', to_tsvector('hidden'), ARRAY[]::text[]),
-			(7, 2, 16, '7', 'Other user entry', 'https://example.org/7', '', '', 'unread', true,
+			(7, 2, 16, '7', 'Other user entry', 'https://example.org/7', '', '', 'unread', true, true,
 				'2025-01-01', '2025-01-01', '2025-01-01', to_tsvector('shared'), ARRAY['one', 'two']);
 	`)
 	if err != nil {
@@ -149,6 +149,9 @@ func TestGetEntryIDsFiltersAndCount(t *testing.T) {
 		}, []int64{1, 2, 3, 4, 5, 6}},
 		{"starred", func(b *EntryQueryBuilder) *EntryQueryBuilder { return b.WithStarred(true) }, []int64{2, 4}},
 		{"not starred", func(b *EntryQueryBuilder) *EntryQueryBuilder { return b.WithStarred(false) }, []int64{1, 3, 5, 6}},
+		{"liked", func(b *EntryQueryBuilder) *EntryQueryBuilder { return b.WithLiked(true) }, []int64{2, 3, 5}},
+		{"not liked", func(b *EntryQueryBuilder) *EntryQueryBuilder { return b.WithLiked(false) }, []int64{1, 4, 6}},
+		{"liked and starred", func(b *EntryQueryBuilder) *EntryQueryBuilder { return b.WithLiked(true).WithStarred(true) }, []int64{2}},
 		{"combined", func(b *EntryQueryBuilder) *EntryQueryBuilder {
 			return b.WithGloballyVisible().WithStatuses(model.EntryStatusUnread).WithTags("ONE", "two").WithSearchQuery("shared")
 		}, []int64{1, 3}},

@@ -252,6 +252,8 @@ func (h *greaderHandler) editTagHandler(w http.ResponseWriter, r *http.Request) 
 	var unreadEntryIDs []int64
 	var starredEntryIDs []int64
 	var unstarredEntryIDs []int64
+	var likedEntryIDs []int64
+	var unlikedEntryIDs []int64
 	for _, entry := range entries {
 		if read, exists := tags[ReadStream]; exists {
 			if read && entry.Status == model.EntryStatusUnread {
@@ -268,6 +270,13 @@ func (h *greaderHandler) editTagHandler(w http.ResponseWriter, r *http.Request) 
 				n++
 			} else if !starred && entry.Starred {
 				unstarredEntryIDs = append(unstarredEntryIDs, entry.ID)
+			}
+		}
+		if liked, exists := tags[LikeStream]; exists {
+			if liked && !entry.Liked {
+				likedEntryIDs = append(likedEntryIDs, entry.ID)
+			} else if !liked && entry.Liked {
+				unlikedEntryIDs = append(unlikedEntryIDs, entry.ID)
 			}
 		}
 	}
@@ -298,6 +307,22 @@ func (h *greaderHandler) editTagHandler(w http.ResponseWriter, r *http.Request) 
 
 	if len(starredEntryIDs) > 0 {
 		err = h.store.SetEntriesStarredState(userID, starredEntryIDs, true)
+		if err != nil {
+			response.JSONServerError(w, r, err)
+			return
+		}
+	}
+
+	if len(unlikedEntryIDs) > 0 {
+		err = h.store.SetEntriesLikedState(userID, unlikedEntryIDs, false)
+		if err != nil {
+			response.JSONServerError(w, r, err)
+			return
+		}
+	}
+
+	if len(likedEntryIDs) > 0 {
+		err = h.store.SetEntriesLikedState(userID, likedEntryIDs, true)
 		if err != nil {
 			response.JSONServerError(w, r, err)
 			return
@@ -649,6 +674,7 @@ func (h *greaderHandler) streamItemContentsHandler(w http.ResponseWriter, r *htt
 	userReadingList := streamPrefix + readingListStreamSuffix
 	userRead := streamPrefix + readStreamSuffix
 	userStarred := streamPrefix + starredStreamSuffix
+	userLike := streamPrefix + likeStreamSuffix
 
 	itemIDs, err := parseItemIDsFromRequest(r)
 	if err != nil {
@@ -703,6 +729,10 @@ func (h *greaderHandler) streamItemContentsHandler(w http.ResponseWriter, r *htt
 
 		if entry.Starred {
 			categories = append(categories, userStarred)
+		}
+
+		if entry.Liked {
+			categories = append(categories, userLike)
 		}
 
 		entry.Content = mediaproxy.RewriteDocumentWithAbsoluteProxyURL(entry.Content)
@@ -1010,6 +1040,8 @@ func (h *greaderHandler) streamItemIDsHandler(w http.ResponseWriter, r *http.Req
 		h.handleReadingListStreamHandler(w, r, rm)
 	case StarredStream:
 		h.handleStarredStreamHandler(w, r, rm)
+	case LikeStream:
+		h.handleLikeStreamHandler(w, r, rm)
 	case ReadStream:
 		h.handleReadStreamHandler(w, r, rm)
 	case FeedStream:
@@ -1083,6 +1115,32 @@ func (h *greaderHandler) handleStarredStreamHandler(w http.ResponseWriter, r *ht
 	response.JSON(w, r, streamIDResponse{itemRefs, continuation})
 }
 
+func (h *greaderHandler) handleLikeStreamHandler(w http.ResponseWriter, r *http.Request, rm requestModifiers) {
+	builder := h.store.NewEntryQueryBuilder(rm.UserID).
+		WithLiked(true).
+		WithLimitAndMaximum(rm.Count, model.MaxEntryIDsLimit).
+		WithOffset(rm.Offset).
+		WithSorting(model.DefaultSortingOrder, rm.SortDirection)
+
+	applyStreamFilters(r, builder, rm)
+
+	if rm.StartTime > 0 {
+		builder = builder.AfterPublishedDate(time.Unix(rm.StartTime, 0))
+	}
+
+	if rm.StopTime > 0 {
+		builder = builder.BeforePublishedDate(time.Unix(rm.StopTime, 0))
+	}
+
+	itemRefs, continuation, err := getItemRefsAndContinuation(*builder, rm)
+	if err != nil {
+		response.JSONServerError(w, r, err)
+		return
+	}
+
+	response.JSON(w, r, streamIDResponse{itemRefs, continuation})
+}
+
 func (h *greaderHandler) handleReadStreamHandler(w http.ResponseWriter, r *http.Request, rm requestModifiers) {
 	builder := h.store.NewEntryQueryBuilder(rm.UserID).
 		WithStatuses(model.EntryStatusRead).
@@ -1110,8 +1168,8 @@ func (h *greaderHandler) handleReadStreamHandler(w http.ResponseWriter, r *http.
 }
 
 // applyStreamFilters keeps only the items in the states the request includes (it),
-// and drops the items in the states it excludes (xt). Only the read and starred states
-// are supported: other filters are logged and ignored.
+// and drops the items in the states it excludes (xt). Only the read, starred and
+// liked states are supported: other filters are logged and ignored.
 func applyStreamFilters(r *http.Request, builder *storage.EntryQueryBuilder, rm requestModifiers) {
 	for _, s := range rm.ExcludeTargets {
 		switch s.Type {
@@ -1119,6 +1177,8 @@ func applyStreamFilters(r *http.Request, builder *storage.EntryQueryBuilder, rm 
 			builder.WithStatuses(model.EntryStatusUnread)
 		case StarredStream:
 			builder.WithStarred(false)
+		case LikeStream:
+			builder.WithLiked(false)
 		default:
 			logIgnoredStreamFilter(r, paramStreamExcludes, s)
 		}
@@ -1130,6 +1190,8 @@ func applyStreamFilters(r *http.Request, builder *storage.EntryQueryBuilder, rm 
 			builder.WithStatuses(model.EntryStatusRead)
 		case StarredStream:
 			builder.WithStarred(true)
+		case LikeStream:
+			builder.WithLiked(true)
 		default:
 			logIgnoredStreamFilter(r, paramStreamFilters, s)
 		}
@@ -1303,8 +1365,10 @@ func checkAndSimplifyTags(addTags []Stream, removeTags []Stream) (map[StreamType
 			tags[ReadStream] = false
 		case StarredStream:
 			tags[StarredStream] = true
-		case BroadcastStream, LikeStream:
-			slog.Debug("Broadcast & Like tags are not implemented!")
+		case LikeStream:
+			tags[LikeStream] = true
+		case BroadcastStream:
+			slog.Debug("Broadcast tags are not implemented!")
 		default:
 			return nil, fmt.Errorf("googlereader: unsupported tag type: %s", s.Type)
 		}
@@ -1326,8 +1390,13 @@ func checkAndSimplifyTags(addTags []Stream, removeTags []Stream) (map[StreamType
 				return nil, fmt.Errorf("googlereader: %s should not be supplied for add and remove simultaneously", starredStreamSuffix)
 			}
 			tags[StarredStream] = false
-		case BroadcastStream, LikeStream:
-			slog.Debug("Broadcast & Like tags are not implemented!")
+		case LikeStream:
+			if liked, ok := tags[LikeStream]; ok && liked {
+				return nil, fmt.Errorf("googlereader: %s should not be supplied for add and remove simultaneously", likeStreamSuffix)
+			}
+			tags[LikeStream] = false
+		case BroadcastStream:
+			slog.Debug("Broadcast tags are not implemented!")
 		default:
 			return nil, fmt.Errorf("googlereader: unsupported tag type: %s", s.Type)
 		}
