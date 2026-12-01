@@ -46,6 +46,27 @@ func ValidateFeedCreation(store *storage.Storage, userID int64, request *model.F
 		return locale.NewLocalizedError("error.feed_category_not_found")
 	}
 
+	return ValidateFeedRules(request)
+}
+
+// ValidateFeedSettings runs every feed-creation check that does not require
+// database access: the mandatory/absolute feed URL and all rewriting,
+// filtering and proxy rules. It is used by the atomic OPML import to validate
+// the whole document before opening a transaction.
+func ValidateFeedSettings(request *model.FeedCreationRequest) *locale.LocalizedError {
+	if request.FeedURL == "" {
+		return locale.NewLocalizedError("error.feed_mandatory_fields")
+	}
+
+	if !urllib.IsAbsoluteURL(request.FeedURL) {
+		return locale.NewLocalizedError("error.invalid_feed_url")
+	}
+
+	return ValidateFeedRules(request)
+}
+
+// ValidateFeedRules validates the feed settings expressed as rules and URLs.
+func ValidateFeedRules(request *model.FeedCreationRequest) *locale.LocalizedError {
 	if !IsValidRegex(request.BlocklistRules) {
 		return locale.NewLocalizedError("error.feed_invalid_blocklist_rule")
 	}

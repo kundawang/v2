@@ -227,6 +227,7 @@
     "form.feed.label.user_agent": "Varsayılan User Agent'i Geçersiz Kıl",
     "form.feed.label.webhook_url": "Webhook URL'sini geçersiz kıl",
     "form.import.label.file": "OPML dosyası",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL",
     "form.integration.archiveorg_activate": "Makaleleri archive.org'a gönder",
     "form.integration.apprise_activate": "Makaleleri Apprise'a gönder",

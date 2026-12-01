@@ -227,6 +227,7 @@
     "form.feed.label.user_agent": "Ohita oletuskäyttäjäagentti",
     "form.feed.label.webhook_url": "Ohita oletus-webhook-osoite",
     "form.import.label.file": "OPML-tiedosto",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL-osoite",
     "form.integration.archiveorg_activate": "Työnnä merkinnät osoitteeseen archive.org",
     "form.integration.apprise_activate": "Lähetä merkinnät Appriseen",

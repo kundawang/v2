@@ -142,27 +142,7 @@ func applySubscriptionSettings(feed *model.Feed, s subcription) {
 }
 
 func validateSubscription(userID, categoryID int64, store *storage.Storage, s subcription) error {
-	feedCreationRequest := &model.FeedCreationRequest{
-		FeedURL:                     s.FeedURL,
-		CategoryID:                  categoryID,
-		UserAgent:                   s.UserAgent,
-		Crawler:                     s.Crawler,
-		IgnoreEntryUpdates:          s.IgnoreEntryUpdates,
-		Disabled:                    s.Disabled,
-		NoMediaPlayer:               s.NoMediaPlayer,
-		IgnoreHTTPCache:             s.IgnoreHTTPCache,
-		AllowSelfSignedCertificates: s.AllowSelfSignedCertificates,
-		FetchViaProxy:               s.FetchViaProxy,
-		HideGlobally:                s.HideGlobally,
-		DisableHTTP2:                s.DisableHTTP2,
-		ScraperRules:                s.ScraperRules,
-		RewriteRules:                s.RewriteRules,
-		BlocklistRules:              s.BlocklistRules,
-		KeeplistRules:               s.KeeplistRules,
-		BlockFilterEntryRules:       s.BlockFilterEntryRules,
-		KeepFilterEntryRules:        s.KeepFilterEntryRules,
-		UrlRewriteRules:             s.UrlRewriteRules,
-	}
+	feedCreationRequest := feedCreationRequestFromSubscription(s, categoryID)
 
 	if validationErr := validator.ValidateFeedCreation(store, userID, feedCreationRequest); validationErr != nil {
 		return validationErr.Error()

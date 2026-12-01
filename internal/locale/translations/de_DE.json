@@ -227,6 +227,7 @@
     "form.feed.label.user_agent": "Standardbenutzeragenten überschreiben",
     "form.feed.label.webhook_url": "Webhook-URL überschreiben",
     "form.import.label.file": "OPML-Datei",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL",
     "form.integration.archiveorg_activate": "Artikel zu archive.org pushen",
     "form.integration.apprise_activate": "Artikel zu Apprise pushen",

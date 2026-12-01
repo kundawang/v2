@@ -646,6 +646,54 @@ func (c *Client) ImportContext(ctx context.Context, f io.ReadCloser) error {
 	return err
 }
 
+// ImportOptions configures an OPML import.
+type ImportOptions struct {
+	// Atomic requests the all-or-nothing import mode: the server validates
+	// the whole document and commits new categories and feeds in a single
+	// transaction, rolling everything back if any subscription fails.
+	Atomic bool
+}
+
+// ImportResult is the summary returned by an OPML import.
+type ImportResult struct {
+	Message           string `json:"message"`
+	Atomic            bool   `json:"atomic"`
+	Total             int    `json:"total"`
+	CreatedFeeds      int    `json:"created_feeds"`
+	SkippedFeeds      int    `json:"skipped_feeds"`
+	DuplicateURLs     int    `json:"duplicate_urls"`
+	CreatedCategories int    `json:"created_categories"`
+}
+
+// ImportWithOptions imports an OPML file with the given options and returns
+// the import summary. When options.Atomic is false it is equivalent to
+// ImportContext and returns the default success response.
+func (c *Client) ImportWithOptions(ctx context.Context, f io.ReadCloser, options ImportOptions) (*ImportResult, error) {
+	path := "/v1/import"
+	if options.Atomic {
+		path += "?atomic=true"
+	}
+
+	body, err := c.request.PostFile(ctx, path, f)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+
+	var result ImportResult
+	if err := json.NewDecoder(body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("miniflux: unable to decode OPML import response: %w", err)
+	}
+
+	return &result, nil
+}
+
+// ImportAtomic imports an OPML file in atomic all-or-nothing mode and returns
+// the import summary.
+func (c *Client) ImportAtomic(ctx context.Context, f io.ReadCloser) (*ImportResult, error) {
+	return c.ImportWithOptions(ctx, f, ImportOptions{Atomic: true})
+}
+
 // Feed gets a feed.
 func (c *Client) Feed(feedID int64) (*Feed, error) {
 	ctx, cancel := withDefaultTimeout()

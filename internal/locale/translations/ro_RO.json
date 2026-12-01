@@ -230,6 +230,7 @@
     "form.feed.label.user_agent": "Suprascrie User Agent Predefinit",
     "form.feed.label.webhook_url": "URL Webhook (pentru a primi notificări despre evenimentele de intrare)",
     "form.import.label.file": "Fișier OPML",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL",
     "form.integration.archiveorg_activate": "Trimite înregistrările pe archive.org",
     "form.integration.apprise_activate": "Trimite înregistrările pe Apprise",

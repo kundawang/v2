@@ -230,6 +230,7 @@
     "form.feed.label.user_agent": "Zastąp domyślny agent użytkownika",
     "form.feed.label.webhook_url": "Zastąp adres URL webhooka",
     "form.import.label.file": "Plik OPML",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "Adres URL",
     "form.integration.archiveorg_activate": "Przesyłaj wpisy do archive.org",
     "form.integration.apprise_activate": "Przesyłaj wpisy do Apprise",

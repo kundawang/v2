@@ -67,10 +67,19 @@ func (s *Storage) Category(userID, categoryID int64) (*model.Category, error) {
 // FirstCategory returns the first category for the given user.
 // It returns ErrNoCategory if the user does not have any category.
 func (s *Storage) FirstCategory(userID int64) (*model.Category, error) {
+	return firstCategory(s.db, userID)
+}
+
+// FirstCategoryTx is the transaction-aware version of FirstCategory.
+func (s *Storage) FirstCategoryTx(tx *sql.Tx, userID int64) (*model.Category, error) {
+	return firstCategory(tx, userID)
+}
+
+func firstCategory(q rowQueryExecutor, userID int64) (*model.Category, error) {
 	query := `SELECT id, user_id, title, hide_globally FROM categories WHERE user_id=$1 ORDER BY title ASC LIMIT 1`
 
 	var category model.Category
-	err := s.db.QueryRow(query, userID).Scan(&category.ID, &category.UserID, &category.Title, &category.HideGlobally)
+	err := q.QueryRow(query, userID).Scan(&category.ID, &category.UserID, &category.Title, &category.HideGlobally)
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -84,10 +93,19 @@ func (s *Storage) FirstCategory(userID int64) (*model.Category, error) {
 
 // CategoryByTitle finds a category by its case-insensitive title, preferring an exact match.
 func (s *Storage) CategoryByTitle(userID int64, title string) (*model.Category, error) {
+	return categoryByTitle(s.db, userID, title)
+}
+
+// CategoryByTitleTx is the transaction-aware version of CategoryByTitle.
+func (s *Storage) CategoryByTitleTx(tx *sql.Tx, userID int64, title string) (*model.Category, error) {
+	return categoryByTitle(tx, userID, title)
+}
+
+func categoryByTitle(q rowQueryExecutor, userID int64, title string) (*model.Category, error) {
 	var category model.Category
 
 	query := `SELECT id, user_id, title, hide_globally FROM categories WHERE user_id=$1 AND lower(title)=lower($2) ORDER BY title=$2 DESC, id ASC LIMIT 1`
-	err := s.db.QueryRow(query, userID, title).Scan(&category.ID, &category.UserID, &category.Title, &category.HideGlobally)
+	err := q.QueryRow(query, userID, title).Scan(&category.ID, &category.UserID, &category.Title, &category.HideGlobally)
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -97,6 +115,58 @@ func (s *Storage) CategoryByTitle(userID int64, title string) (*model.Category, 
 	default:
 		return &category, nil
 	}
+}
+
+// GetOrCreateCategoryTx returns the category with the given title for the user,
+// creating it inside tx when no matching category exists. The insert uses
+// ON CONFLICT on the (user_id, title) unique constraint so concurrent imports
+// racing to create the same category converge on the row committed by the
+// winner instead of failing the whole transaction. The returned boolean is
+// true when the category was inserted by this call.
+func (s *Storage) GetOrCreateCategoryTx(tx *sql.Tx, userID int64, title string) (*model.Category, bool, error) {
+	category, err := categoryByTitle(tx, userID, title)
+	if err != nil {
+		return nil, false, err
+	}
+	if category != nil {
+		return category, false, nil
+	}
+
+	var created model.Category
+	query := `
+		INSERT INTO categories
+			(user_id, title, hide_globally)
+		VALUES
+			($1, $2, $3)
+		ON CONFLICT (user_id, title) DO NOTHING
+		RETURNING
+			id,
+			user_id,
+			title,
+			hide_globally
+	`
+	err = tx.QueryRow(query, userID, title, false).Scan(
+		&created.ID,
+		&created.UserID,
+		&created.Title,
+		&created.HideGlobally,
+	)
+	if err == nil {
+		return &created, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, fmt.Errorf(`store: unable to create category %q for user ID %d: %w`, title, userID, err)
+	}
+
+	// A concurrent transaction won the unique-constraint race.
+	category, err = categoryByTitle(tx, userID, title)
+	if err != nil {
+		return nil, false, err
+	}
+	if category == nil {
+		return nil, false, fmt.Errorf(`store: category %q for user ID %d disappeared after a concurrent insert`, title, userID)
+	}
+	return category, false, nil
 }
 
 // Categories returns all categories that belongs to the given user.

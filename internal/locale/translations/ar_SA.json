@@ -239,6 +239,7 @@
     "form.feed.label.user_agent": "تجاوز وكيل المستخدم الافتراضي (User Agent)",
     "form.feed.label.webhook_url": "تجاوز رابط الويب هوك (Webhook)",
     "form.import.label.file": "ملف OPML",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "الرابط",
     "form.integration.archiveorg_activate": "إرسال المقالات إلى archive.org",
     "form.integration.apprise_activate": "إرسال المقالات إلى Apprise",

@@ -18,6 +18,8 @@
     <label for="form-file">{{ t "form.import.label.file" }}</label>
     <input type="file" name="file" id="form-file">
 
+    <label><input type="checkbox" name="atomic" value="1"> {{ t "form.import.label.atomic" }}</label>
+
     <div class="buttons">
         <button type="submit" class="button button-primary" data-label-loading="{{ t "form.submit.saving" }}">{{ t "action.import" }}</button>
     </div>
@@ -28,6 +30,8 @@
 
     <label for="form-url">{{ t "form.import.label.url" }}</label>
     <input type="url" name="url" id="form-url" required>
+
+    <label><input type="checkbox" name="atomic" value="1"> {{ t "form.import.label.atomic" }}</label>
 
     <div class="buttons">
         <button type="submit" class="button button-primary" data-label-loading="{{ t "form.submit.saving" }}">{{ t "action.import" }}</button>

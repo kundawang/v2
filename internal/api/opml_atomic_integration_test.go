@@ -1,0 +1,747 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package api_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	_ "github.com/lib/pq"
+	miniflux "miniflux.app/v2/client"
+)
+
+// opmlImportResponse mirrors the JSON body returned by POST /v1/import.
+type opmlImportResponse struct {
+	Message           string `json:"message"`
+	Atomic            bool   `json:"atomic"`
+	Total             int    `json:"total"`
+	CreatedFeeds      int    `json:"created_feeds"`
+	SkippedFeeds      int    `json:"skipped_feeds"`
+	DuplicateURLs     int    `json:"duplicate_urls"`
+	CreatedCategories int    `json:"created_categories"`
+}
+
+type opmlTestEntry struct {
+	Title string
+	URL   string
+}
+
+type opmlTestCategory struct {
+	Name    string
+	Entries []opmlTestEntry
+}
+
+// opmlTestToken returns a unique, SQL-identifier-safe token for one test run.
+func opmlTestToken() string {
+	return strconv.FormatInt(time.Now().UnixNano(), 10) + strconv.Itoa(rand.IntN(1_000_000))
+}
+
+// buildTestOPML renders a minimal OPML 2.0 document from test categories.
+// All generated values are ASCII and XML-safe.
+func buildTestOPML(categories ...opmlTestCategory) string {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	b.WriteString(`<opml version="2.0"><body>` + "\n")
+	for _, category := range categories {
+		fmt.Fprintf(&b, `  <outline title=%q text=%q>`+"\n", category.Name, category.Name)
+		for _, entry := range category.Entries {
+			fmt.Fprintf(&b, `    <outline title=%q text=%q xmlUrl=%q htmlUrl=%q/>`+"\n",
+				entry.Title, entry.Title, entry.URL, entry.URL)
+		}
+		b.WriteString("  </outline>\n")
+	}
+	b.WriteString(`</body></opml>`)
+	return b.String()
+}
+
+// newTestDatabase opens a dedicated connection pool to the integration
+// database, used for fault injection and direct row assertions.
+func newTestDatabase(t *testing.T) *sql.DB {
+	t.Helper()
+
+	databaseURL := os.Getenv("TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip(skipIntegrationTestsMessage)
+	}
+
+	db, err := sql.Open("postgres", databaseURL)
+	if err != nil {
+		t.Fatalf("Unable to open test database: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		t.Fatalf("Unable to ping test database: %v", err)
+	}
+
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func countTestRows(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+
+	var count int
+	if err := db.QueryRowContext(t.Context(), query, args...).Scan(&count); err != nil {
+		t.Fatalf("Count query failed: %v\nQuery: %s", err, query)
+	}
+	return count
+}
+
+// postOPMLImport sends an OPML document directly over HTTP and returns the
+// status code and raw response body, so tests can assert both the outcome and
+// the exact response payload.
+func postOPMLImport(t *testing.T, baseURL, username, password, payload string, atomic bool) (int, string) {
+	t.Helper()
+
+	path := "/v1/import"
+	if atomic {
+		path += "?atomic=true"
+	}
+
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+path, strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Unable to create import request: %v", err)
+	}
+	request.SetBasicAuth(username, password)
+	request.Header.Set("Content-Type", "application/xml")
+
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("OPML import request failed: %v", err)
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("Unable to read import response: %v", err)
+	}
+	return response.StatusCode, string(body)
+}
+
+func decodeOPMLImportResponse(t *testing.T, body string) opmlImportResponse {
+	t.Helper()
+
+	var response opmlImportResponse
+	if err := json.Unmarshal([]byte(body), &response); err != nil {
+		t.Fatalf("Unable to decode import response %q: %v", body, err)
+	}
+	return response
+}
+
+// installFeedFaultTrigger creates a BEFORE INSERT trigger on feeds that
+// raises an exception when the exact marker URL is inserted for the given
+// user. The failure therefore happens mid-import, after earlier rows of the
+// same transaction have been written. The trigger and function are removed
+// when the test ends.
+func installFeedFaultTrigger(t *testing.T, db *sql.DB, token string, userID int64, markerURL string) {
+	t.Helper()
+
+	functionName := "opml_atomic_fault_fn_" + token
+	triggerName := "opml_atomic_fault_trg_" + token
+
+	createFunction := `
+		CREATE OR REPLACE FUNCTION ` + functionName + `() RETURNS trigger AS $fault$
+		BEGIN
+			RAISE EXCEPTION 'injected mid-import database failure for feed: %', NEW.feed_url;
+		END;
+		$fault$ LANGUAGE plpgsql;
+	`
+	if _, err := db.ExecContext(context.Background(), createFunction); err != nil {
+		t.Fatalf("Unable to create fault function: %v", err)
+	}
+
+	// markerURL and token are generated by the test (digits and fixed URL
+	// characters only), so inlining them is safe.
+	createTrigger := `
+		CREATE TRIGGER ` + triggerName + `
+			BEFORE INSERT ON feeds
+			FOR EACH ROW
+			WHEN (NEW.user_id = ` + strconv.FormatInt(userID, 10) +
+		` AND NEW.feed_url = '` + markerURL + `')
+			EXECUTE FUNCTION ` + functionName + `();
+	`
+	if _, err := db.ExecContext(context.Background(), createTrigger); err != nil {
+		t.Fatalf("Unable to create fault trigger: %v", err)
+	}
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = db.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+triggerName+` ON feeds`)
+		_, _ = db.ExecContext(ctx, `DROP FUNCTION IF EXISTS `+functionName+`()`)
+	})
+}
+
+// seedExistingSubscription inserts a category and a feed directly, simulating
+// a subscription that already existed before the import. It returns the new
+// category and feed IDs.
+func seedExistingSubscription(t *testing.T, db *sql.DB, userID int64, categoryTitle, feedTitle, feedURL string) (int64, int64) {
+	t.Helper()
+
+	var categoryID int64
+	if err := db.QueryRowContext(t.Context(),
+		`INSERT INTO categories (user_id, title, hide_globally) VALUES ($1, $2, false) RETURNING id`,
+		userID, categoryTitle,
+	).Scan(&categoryID); err != nil {
+		t.Fatalf("Unable to seed category: %v", err)
+	}
+
+	var feedID int64
+	if err := db.QueryRowContext(t.Context(),
+		`INSERT INTO feeds (user_id, category_id, title, feed_url, site_url)
+		 VALUES ($1, $2, $3, $4, $4) RETURNING id`,
+		userID, categoryID, feedTitle, feedURL,
+	).Scan(&feedID); err != nil {
+		t.Fatalf("Unable to seed feed: %v", err)
+	}
+
+	return categoryID, feedID
+}
+
+// TestOPMLAtomicImportRejectsLateInvalidEntryWithoutWrites verifies that the
+// atomic mode validates the whole document first: an invalid subscription in
+// the last outline produces a 400 response and leaves no category or feed
+// behind, even though earlier entries were valid.
+func TestOPMLAtomicImportRejectsLateInvalidEntryWithoutWrites(t *testing.T) {
+	testConfig := requireIntegrationTestConfig(t)
+	client, user := testConfig.newRegularUser(t)
+	db := newTestDatabase(t)
+	token := opmlTestToken()
+
+	categoryName := "Atomic Invalid Cat " + token
+	goodURL1 := "https://atomic-invalid-" + token + ".example/feed-1.xml"
+	goodURL2 := "https://atomic-invalid-" + token + ".example/feed-2.xml"
+	invalidURL := "not-a-valid-feed-url"
+
+	payload := buildTestOPML(
+		opmlTestCategory{
+			Name: categoryName,
+			Entries: []opmlTestEntry{
+				{Title: "Valid feed one", URL: goodURL1},
+				{Title: "Valid feed two", URL: goodURL2},
+				{Title: "Late invalid feed", URL: invalidURL},
+			},
+		},
+	)
+
+	status, body := postOPMLImport(t, testConfig.testBaseURL, user.Username, testConfig.testRegularPassword, payload, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected status 400 for invalid late entry, got %d: %s", status, body)
+	}
+	if !strings.Contains(body, `"error_message"`) || !strings.Contains(body, invalidURL) {
+		t.Fatalf("expected error response mentioning %q, got %s", invalidURL, body)
+	}
+	if !strings.Contains(body, "Invalid feed URL") {
+		t.Fatalf("expected the localized validation reason in the response, got %s", body)
+	}
+
+	if count := countTestRows(t, db, `SELECT count(*) FROM categories WHERE user_id=$1 AND title=$2`, user.ID, categoryName); count != 0 {
+		t.Fatalf("atomic import rolled back incorrectly? %d category row(s) persisted", count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url LIKE $2`,
+		user.ID, "https://atomic-invalid-"+token+".example/%"); count != 0 {
+		t.Fatalf("expected no feed rows after validation failure, got %d", count)
+	}
+
+	// The generated client surfaces the 400 as ErrBadRequest.
+	_, err := client.ImportAtomic(t.Context(), io.NopCloser(strings.NewReader(payload)))
+	if !errors.Is(err, miniflux.ErrBadRequest) {
+		t.Fatalf("expected client ErrBadRequest, got %v", err)
+	}
+}
+
+// TestOPMLLegacyImportStillCommitsProgress documents the backward-compatible
+// default behavior: without the atomic option, earlier categories and feeds
+// are committed as the document is processed, and a late invalid entry
+// surfaces as a server error. The atomic test above is the replacement.
+func TestOPMLLegacyImportStillCommitsProgress(t *testing.T) {
+	testConfig := requireIntegrationTestConfig(t)
+	_, user := testConfig.newRegularUser(t)
+	db := newTestDatabase(t)
+	token := opmlTestToken()
+
+	categoryName := "Legacy Partial Cat " + token
+	goodURL1 := "https://legacy-partial-" + token + ".example/feed-1.xml"
+	goodURL2 := "https://legacy-partial-" + token + ".example/feed-2.xml"
+	invalidURL := "not-a-valid-feed-url"
+
+	payload := buildTestOPML(
+		opmlTestCategory{
+			Name: categoryName,
+			Entries: []opmlTestEntry{
+				{Title: "Legacy good one", URL: goodURL1},
+				{Title: "Legacy good two", URL: goodURL2},
+				{Title: "Legacy late invalid", URL: invalidURL},
+			},
+		},
+	)
+
+	status, body := postOPMLImport(t, testConfig.testBaseURL, user.Username, testConfig.testRegularPassword, payload, false)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("expected legacy path to keep returning 500 for a validation failure, got %d: %s", status, body)
+	}
+
+	if count := countTestRows(t, db, `SELECT count(*) FROM categories WHERE user_id=$1 AND title=$2`, user.ID, categoryName); count != 1 {
+		t.Fatalf("legacy import must keep the already-created category, got %d", count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url LIKE $2`,
+		user.ID, "https://legacy-partial-"+token+".example/%"); count != 2 {
+		t.Fatalf("legacy import must keep the already-created feeds, got %d", count)
+	}
+}
+
+// TestOPMLAtomicImportFaultRollback verifies the transactional guarantee with a
+// database failure injected halfway through the import. Every category and
+// feed created by the failed atomic import must vanish, while a subscription
+// that already existed before the import is skipped and left byte-for-byte
+// untouched. A subsequent clean atomic import must succeed.
+func TestOPMLAtomicImportFaultRollbackAndPreservesExisting(t *testing.T) {
+	testConfig := requireIntegrationTestConfig(t)
+	client, user := testConfig.newRegularUser(t)
+	db := newTestDatabase(t)
+	token := opmlTestToken()
+
+	existingCategoryTitle := "Existing Category " + token
+	existingFeedTitle := "Pre-existing Subscription " + token
+	existingFeedURL := "https://existing-" + token + ".example/already-subscribed.xml"
+	existingCategoryID, existingFeedID := seedExistingSubscription(t, db, user.ID, existingCategoryTitle, existingFeedTitle, existingFeedURL)
+
+	markerURL := "https://fault-" + token + ".example/feed-fail.xml"
+	installFeedFaultTrigger(t, db, token, user.ID, markerURL)
+
+	payload := buildTestOPML(
+		opmlTestCategory{
+			Name: "Fault Category A " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Inserted before failure", URL: "https://fault-" + token + ".example/feed-ok-1.xml"},
+				// Already subscribed: the historical skip rule must apply and
+				// this row must not be modified or deleted.
+				{Title: "Already exists in OPML", URL: existingFeedURL},
+			},
+		},
+		opmlTestCategory{
+			Name: "Fault Category B " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Triggers injected failure", URL: markerURL},
+				{Title: "Never reached", URL: "https://fault-" + token + ".example/feed-ok-3.xml"},
+			},
+		},
+	)
+
+	status, body := postOPMLImport(t, testConfig.testBaseURL, user.Username, testConfig.testRegularPassword, payload, true)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 from injected database failure, got %d: %s", status, body)
+	}
+	if !strings.Contains(body, "injected mid-import database failure") {
+		t.Fatalf("expected the injected database error to reach the response, got %s", body)
+	}
+
+	// All rows created by the failed transaction must have been rolled back.
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM categories WHERE user_id=$1 AND title LIKE $2`,
+		user.ID, "Fault Category%"+token+"%"); count != 0 {
+		t.Fatalf("expected all fault categories to roll back, got %d", count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url LIKE $2`,
+		user.ID, "https://fault-"+token+".example/%"); count != 0 {
+		t.Fatalf("expected all fault feeds to roll back, got %d", count)
+	}
+
+	// The pre-existing subscription and its category must be intact.
+	var preservedTitle string
+	var preservedCategoryID int64
+	if err := db.QueryRowContext(t.Context(),
+		`SELECT title, category_id FROM feeds WHERE id=$1 AND user_id=$2`,
+		existingFeedID, user.ID,
+	).Scan(&preservedTitle, &preservedCategoryID); err != nil {
+		t.Fatalf("pre-existing feed disappeared after failed import: %v", err)
+	}
+	if preservedTitle != existingFeedTitle {
+		t.Fatalf("pre-existing feed title was modified: got %q want %q", preservedTitle, existingFeedTitle)
+	}
+	if preservedCategoryID != existingCategoryID {
+		t.Fatalf("pre-existing feed category was rewritten: got %d want %d", preservedCategoryID, existingCategoryID)
+	}
+	if count := countTestRows(t, db, `SELECT count(*) FROM feeds WHERE id=$1`, existingFeedID); count != 1 {
+		t.Fatalf("pre-existing feed must remain exactly once, count=%d", count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM categories WHERE id=$1 AND user_id=$2 AND title=$3`,
+		existingCategoryID, user.ID, existingCategoryTitle); count != 1 {
+		t.Fatalf("pre-existing category must remain unchanged, count=%d", count)
+	}
+
+	// The database and server remain usable after the rolled-back failure.
+	recoveryPayload := buildTestOPML(
+		opmlTestCategory{
+			Name: "Recovery Category " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Recovery feed", URL: "https://recovery-" + token + ".example/feed.xml"},
+			},
+		},
+	)
+	recoveryResult, err := client.ImportAtomic(t.Context(), io.NopCloser(strings.NewReader(recoveryPayload)))
+	if err != nil {
+		t.Fatalf("clean atomic import after fault should succeed: %v", err)
+	}
+	if recoveryResult.CreatedFeeds != 1 || recoveryResult.CreatedCategories != 1 {
+		t.Fatalf("unexpected recovery result: %+v", recoveryResult)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`,
+		user.ID, "https://recovery-"+token+".example/feed.xml"); count != 1 {
+		t.Fatalf("recovery feed was not committed")
+	}
+}
+
+// TestOPMLAtomicImportDuplicateURLsInFile covers repeated URLs inside one
+// OPML document (including repeats filed under different categories): the
+// first occurrence wins, duplicates are counted and never create extra rows,
+// and a second import skips the now-existing subscription.
+func TestOPMLAtomicImportDuplicateURLsInFile(t *testing.T) {
+	testConfig := requireIntegrationTestConfig(t)
+	_, user := testConfig.newRegularUser(t)
+	db := newTestDatabase(t)
+	token := opmlTestToken()
+
+	duplicateURL := "https://dup-" + token + ".example/feed.xml"
+	payload := buildTestOPML(
+		opmlTestCategory{
+			Name: "Dup Primary " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Duplicate URL first", URL: duplicateURL},
+			},
+		},
+		opmlTestCategory{
+			Name: "Dup Secondary " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Duplicate URL second", URL: duplicateURL},
+			},
+		},
+		opmlTestCategory{
+			Name: "Dup Tertiary " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Duplicate URL third", URL: duplicateURL},
+			},
+		},
+	)
+
+	status, body := postOPMLImport(t, testConfig.testBaseURL, user.Username, testConfig.testRegularPassword, payload, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201 for atomic duplicate import, got %d: %s", status, body)
+	}
+	result := decodeOPMLImportResponse(t, body)
+	if !result.Atomic {
+		t.Fatalf("expected atomic response flag, got %+v", result)
+	}
+	if result.Total != 3 || result.DuplicateURLs != 2 {
+		t.Fatalf("expected total=3 duplicates=2, got %+v", result)
+	}
+	if result.CreatedFeeds != 1 || result.SkippedFeeds != 0 || result.CreatedCategories != 1 {
+		t.Fatalf("expected one feed and one category created, got %+v", result)
+	}
+
+	if count := countTestRows(t, db, `SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`, user.ID, duplicateURL); count != 1 {
+		t.Fatalf("expected exactly one feed for the repeated URL, got %d", count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM categories WHERE user_id=$1 AND title LIKE $2`,
+		user.ID, "Dup %"+token); count != 1 {
+		t.Fatalf("only the first occurrence category should be created, got %d", count)
+	}
+
+	// Re-importing the same file: the unique URL already exists and is skipped.
+	secondStatus, secondBody := postOPMLImport(t, testConfig.testBaseURL, user.Username, testConfig.testRegularPassword, payload, true)
+	if secondStatus != http.StatusCreated {
+		t.Fatalf("expected 201 on re-import, got %d: %s", secondStatus, secondBody)
+	}
+	secondResult := decodeOPMLImportResponse(t, secondBody)
+	if secondResult.CreatedFeeds != 0 || secondResult.SkippedFeeds != 1 || secondResult.CreatedCategories != 0 {
+		t.Fatalf("expected the existing subscription to be skipped, got %+v", secondResult)
+	}
+	if count := countTestRows(t, db, `SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`, user.ID, duplicateURL); count != 1 {
+		t.Fatalf("re-import must not duplicate the feed, got %d", count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM categories WHERE user_id=$1 AND title LIKE $2`,
+		user.ID, "Dup %"+token); count != 1 {
+		t.Fatalf("re-import must not create categories, got %d", count)
+	}
+}
+
+// TestOPMLAtomicImportConcurrent runs several atomic imports of the same file
+// against one user at the same time. The unique constraints plus the
+// conflict-tolerant transaction path must converge on exactly one category per
+// name and one feed per URL, with every request succeeding.
+func TestOPMLAtomicImportConcurrent(t *testing.T) {
+	testConfig := requireIntegrationTestConfig(t)
+	_, user := testConfig.newRegularUser(t)
+	db := newTestDatabase(t)
+	token := opmlTestToken()
+
+	const categoryCount = 4
+	const feedsPerCategory = 2
+	const goroutineCount = 8
+
+	var payloadBuilder strings.Builder
+	payloadBuilder.WriteString(`<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>`)
+	for categoryIndex := 0; categoryIndex < categoryCount; categoryIndex++ {
+		categoryName := fmt.Sprintf("Conc Cat %s C%d", token, categoryIndex)
+		fmt.Fprintf(&payloadBuilder, `<outline title=%q text=%q>`, categoryName, categoryName)
+		for feedIndex := 0; feedIndex < feedsPerCategory; feedIndex++ {
+			feedURL := fmt.Sprintf("https://conc-%s.example/c%d-f%d.xml", token, categoryIndex, feedIndex)
+			fmt.Fprintf(&payloadBuilder, `<outline title=%q text=%q xmlUrl=%q htmlUrl=%q/>`,
+				fmt.Sprintf("Conc Feed %d-%d", categoryIndex, feedIndex),
+				fmt.Sprintf("Conc Feed %d-%d", categoryIndex, feedIndex),
+				feedURL, feedURL)
+		}
+		payloadBuilder.WriteString(`</outline>`)
+	}
+	payloadBuilder.WriteString(`</body></opml>`)
+	payload := payloadBuilder.String()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	results := make([]opmlImportResponse, 0, goroutineCount)
+	importErrors := make([]error, 0, goroutineCount)
+
+	for range goroutineCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			// Each goroutine gets its own client; the HTTP client itself is
+			// safe for concurrent use, but a fresh client mirrors real
+			// concurrent API clients.
+			concurrentClient := miniflux.NewClient(testConfig.testBaseURL, user.Username, testConfig.testRegularPassword)
+			result, err := concurrentClient.ImportAtomic(ctx, io.NopCloser(strings.NewReader(payload)))
+
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				importErrors = append(importErrors, err)
+				return
+			}
+			results = append(results, opmlImportResponse{
+				Atomic:            result.Atomic,
+				Total:             result.Total,
+				CreatedFeeds:      result.CreatedFeeds,
+				SkippedFeeds:      result.SkippedFeeds,
+				DuplicateURLs:     result.DuplicateURLs,
+				CreatedCategories: result.CreatedCategories,
+			})
+		}()
+	}
+	wg.Wait()
+
+	if len(importErrors) != 0 {
+		t.Fatalf("concurrent atomic imports returned errors: %v", importErrors)
+	}
+	if len(results) != goroutineCount {
+		t.Fatalf("expected %d successful responses, got %d", goroutineCount, len(results))
+	}
+
+	expectedFeeds := categoryCount * feedsPerCategory
+	createdFeedsTotal, skippedFeedsTotal, createdCategoriesTotal := 0, 0, 0
+	for _, result := range results {
+		createdFeedsTotal += result.CreatedFeeds
+		skippedFeedsTotal += result.SkippedFeeds
+		createdCategoriesTotal += result.CreatedCategories
+	}
+	if createdFeedsTotal != expectedFeeds {
+		t.Fatalf("across concurrent imports, exactly %d feeds should be created once, got %d", expectedFeeds, createdFeedsTotal)
+	}
+	expectedSkipped := goroutineCount*expectedFeeds - expectedFeeds
+	if skippedFeedsTotal != expectedSkipped {
+		t.Fatalf("expected %d concurrent losers to skip existing feeds, got %d", expectedSkipped, skippedFeedsTotal)
+	}
+	if createdCategoriesTotal != categoryCount {
+		t.Fatalf("across concurrent imports, exactly %d categories should be created once, got %d", categoryCount, createdCategoriesTotal)
+	}
+
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url LIKE $2`,
+		user.ID, "https://conc-"+token+".example/%"); count != expectedFeeds {
+		t.Fatalf("expected exactly %d feed rows after concurrent imports, got %d", expectedFeeds, count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM categories WHERE user_id=$1 AND title LIKE $2`,
+		user.ID, "Conc Cat "+token+"%"); count != categoryCount {
+		t.Fatalf("expected exactly %d category rows after concurrent imports, got %d", categoryCount, count)
+	}
+
+	// A final sequential import skips every feed.
+	sequentialClient := miniflux.NewClient(testConfig.testBaseURL, user.Username, testConfig.testRegularPassword)
+	sequentialResult, err := sequentialClient.ImportAtomic(t.Context(), io.NopCloser(strings.NewReader(payload)))
+	if err != nil {
+		t.Fatalf("sequential re-import failed: %v", err)
+	}
+	if sequentialResult.CreatedFeeds != 0 || sequentialResult.SkippedFeeds != expectedFeeds || sequentialResult.CreatedCategories != 0 {
+		t.Fatalf("expected the sequential re-import to skip all %d feeds, got %+v", expectedFeeds, sequentialResult)
+	}
+}
+
+// TestOPMLAtomicImportCrossUserSameCategory verifies that category names are
+// scoped per user: two users importing a category with the same title (and
+// even the same feed URL) each get their own category and feed. A failed
+// atomic import for one user rolls back only that user's changes and leaves
+// the other user's data untouched.
+func TestOPMLAtomicImportCrossUserSameCategory(t *testing.T) {
+	testConfig := requireIntegrationTestConfig(t)
+	clientA, userA := testConfig.newRegularUser(t)
+	clientB, userB := testConfig.newRegularUser(t)
+	db := newTestDatabase(t)
+	token := opmlTestToken()
+
+	sharedCategoryName := "Cross-User Shared Category " + token
+	sharedFeedURL := "https://cross-shared-" + token + ".example/shared-feed.xml"
+	sharedPayload := buildTestOPML(
+		opmlTestCategory{
+			Name:    sharedCategoryName,
+			Entries: []opmlTestEntry{{Title: "Shared URL per user", URL: sharedFeedURL}},
+		},
+	)
+
+	resultA, err := clientA.ImportAtomic(t.Context(), io.NopCloser(strings.NewReader(sharedPayload)))
+	if err != nil {
+		t.Fatalf("user A atomic import failed: %v", err)
+	}
+	if resultA.CreatedCategories != 1 || resultA.CreatedFeeds != 1 {
+		t.Fatalf("unexpected user A result: %+v", resultA)
+	}
+
+	resultB, err := clientB.ImportAtomic(t.Context(), io.NopCloser(strings.NewReader(sharedPayload)))
+	if err != nil {
+		t.Fatalf("user B atomic import failed: %v", err)
+	}
+	if resultB.CreatedCategories != 1 || resultB.CreatedFeeds != 1 {
+		t.Fatalf("unexpected user B result: %+v", resultB)
+	}
+
+	var categoryIDA, categoryIDB int64
+	if err := db.QueryRowContext(t.Context(),
+		`SELECT id FROM categories WHERE user_id=$1 AND title=$2`, userA.ID, sharedCategoryName,
+	).Scan(&categoryIDA); err != nil {
+		t.Fatalf("user A shared category missing: %v", err)
+	}
+	if err := db.QueryRowContext(t.Context(),
+		`SELECT id FROM categories WHERE user_id=$1 AND title=$2`, userB.ID, sharedCategoryName,
+	).Scan(&categoryIDB); err != nil {
+		t.Fatalf("user B shared category missing: %v", err)
+	}
+	if categoryIDA == categoryIDB {
+		t.Fatalf("same-named categories across users must be distinct rows, both got id %d", categoryIDA)
+	}
+	if count := countTestRows(t, db, `SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`, userA.ID, sharedFeedURL); count != 1 {
+		t.Fatalf("user A should own one feed with the shared URL, got %d", count)
+	}
+	if count := countTestRows(t, db, `SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`, userB.ID, sharedFeedURL); count != 1 {
+		t.Fatalf("user B should own one feed with the shared URL, got %d", count)
+	}
+
+	// User A now runs an atomic import that reuses the shared category but
+	// fails on an injected mid-way database error.
+	faultToken := opmlTestToken()
+	markerURL := "https://cross-fault-" + faultToken + ".example/fail.xml"
+	installFeedFaultTrigger(t, db, faultToken, userA.ID, markerURL)
+
+	failingPayload := buildTestOPML(
+		opmlTestCategory{
+			Name: sharedCategoryName,
+			Entries: []opmlTestEntry{
+				{Title: "New feed in existing shared category", URL: "https://cross-" + token + ".example/a-new.xml"},
+			},
+		},
+		opmlTestCategory{
+			Name: "Cross-User Fault Category " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Injected failure", URL: markerURL},
+			},
+		},
+	)
+
+	status, body := postOPMLImport(t, testConfig.testBaseURL, userA.Username, testConfig.testRegularPassword, failingPayload, true)
+	if status != http.StatusInternalServerError || !strings.Contains(body, "injected mid-import database failure") {
+		t.Fatalf("expected user A fault import to fail with 500 and injection message, got status=%d body=%s", status, body)
+	}
+
+	// User A's new feed is rolled back; the shared category and feed survive.
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`,
+		userA.ID, "https://cross-"+token+".example/a-new.xml"); count != 0 {
+		t.Fatalf("user A new feed must roll back, got %d", count)
+	}
+	if count := countTestRows(t, db, `SELECT count(*) FROM categories WHERE user_id=$1 AND title=$2`, userA.ID, sharedCategoryName); count != 1 {
+		t.Fatalf("user A shared category must remain exactly once, got %d", count)
+	}
+	if count := countTestRows(t, db, `SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`, userA.ID, sharedFeedURL); count != 1 {
+		t.Fatalf("user A pre-existing shared feed must remain, got %d", count)
+	}
+
+	// User B is completely unaffected by user A's failed transaction.
+	if count := countTestRows(t, db, `SELECT count(*) FROM categories WHERE user_id=$1 AND title=$2`, userB.ID, sharedCategoryName); count != 1 {
+		t.Fatalf("user B shared category must be unaffected, got %d", count)
+	}
+	if count := countTestRows(t, db, `SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url=$2`, userB.ID, sharedFeedURL); count != 1 {
+		t.Fatalf("user B shared feed must be unaffected, got %d", count)
+	}
+	if count := countTestRows(t, db,
+		`SELECT count(*) FROM feeds WHERE user_id=$1 AND feed_url LIKE $2`,
+		userB.ID, "https://cross-fault-"+faultToken+".example/%"); count != 0 {
+		t.Fatalf("user B must never see user A's fault feeds, got %d", count)
+	}
+}
+
+// TestOPMLImportDefaultResponseShape verifies that requests without the
+// atomic option keep the historical 201 response body exactly.
+func TestOPMLImportDefaultResponseShape(t *testing.T) {
+	testConfig := requireIntegrationTestConfig(t)
+	_, user := testConfig.newRegularUser(t)
+	token := opmlTestToken()
+
+	payload := buildTestOPML(
+		opmlTestCategory{
+			Name: "Default Shape Category " + token,
+			Entries: []opmlTestEntry{
+				{Title: "Default shape feed", URL: "https://default-shape-" + token + ".example/feed.xml"},
+			},
+		},
+	)
+
+	status, body := postOPMLImport(t, testConfig.testBaseURL, user.Username, testConfig.testRegularPassword, payload, false)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", status, body)
+	}
+	if body != `{"message":"Feeds imported successfully"}` {
+		t.Fatalf("legacy response shape changed: %q", body)
+	}
+
+	// A second default import skips the already-created feed but must return
+	// the same historical response body and status.
+	status, body = postOPMLImport(t, testConfig.testBaseURL, user.Username, testConfig.testRegularPassword, payload, false)
+	if status != http.StatusCreated || body != `{"message":"Feeds imported successfully"}` {
+		t.Fatalf("repeat default import must match legacy behavior, got status=%d body=%s", status, body)
+	}
+}

@@ -6,6 +6,7 @@ package ui // import "miniflux.app/v2/internal/ui"
 import (
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"miniflux.app/v2/internal/config"
@@ -17,6 +18,18 @@ import (
 	"miniflux.app/v2/internal/reader/opml"
 	"miniflux.app/v2/internal/ui/view"
 )
+
+// formFlagEnabled reports whether a checkbox-style form field was submitted
+// with a truthy value (strconv.ParseBool accepts 1, t, T, TRUE, true and
+// True). A missing, empty or unparseable value means the option is disabled.
+func formFlagEnabled(r *http.Request, name string) bool {
+	value := strings.TrimSpace(r.FormValue(name))
+	if value == "" {
+		return false
+	}
+	enabled, err := strconv.ParseBool(value)
+	return err == nil && enabled
+}
 
 func (h *handler) uploadOPML(w http.ResponseWriter, r *http.Request) {
 	user, err := h.store.UserByID(request.UserID(r))
@@ -56,7 +69,14 @@ func (h *handler) uploadOPML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if impErr := opml.NewHandler(h.store).Import(user.ID, file); impErr != nil {
+	opmlHandler := opml.NewHandler(h.store)
+	if atomicImport := formFlagEnabled(r, "atomic"); atomicImport {
+		if _, impErr := opmlHandler.ImportWithOptions(user.ID, file, opml.ImportOptions{Atomic: true}); impErr != nil {
+			view.Set("errorMessage", impErr)
+			view.HTML(w, r, "import")
+			return
+		}
+	} else if impErr := opmlHandler.Import(user.ID, file); impErr != nil {
 		view.Set("errorMessage", impErr)
 		view.HTML(w, r, "import")
 		return
@@ -104,7 +124,15 @@ func (h *handler) fetchOPML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if impErr := opml.NewHandler(h.store).Import(user.ID, responseHandler.Body(config.Opts.HTTPClientMaxBodySize())); impErr != nil {
+	opmlHandler := opml.NewHandler(h.store)
+	opmlBody := responseHandler.Body(config.Opts.HTTPClientMaxBodySize())
+	if atomicImport := formFlagEnabled(r, "atomic"); atomicImport {
+		if _, impErr := opmlHandler.ImportWithOptions(user.ID, opmlBody, opml.ImportOptions{Atomic: true}); impErr != nil {
+			view.Set("errorMessage", impErr)
+			view.HTML(w, r, "import")
+			return
+		}
+	} else if impErr := opmlHandler.Import(user.ID, opmlBody); impErr != nil {
 		view.Set("errorMessage", impErr)
 		view.HTML(w, r, "import")
 		return

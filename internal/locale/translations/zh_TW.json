@@ -224,6 +224,7 @@
     "form.feed.label.user_agent": "覆寫預設的使用者代理",
     "form.feed.label.webhook_url": "覆寫 webhook URL",
     "form.import.label.file": "OPML 檔案",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL",
     "form.integration.archiveorg_activate": "推送文章到 archive.org",
     "form.integration.apprise_activate": "推送文章到 Apprise",

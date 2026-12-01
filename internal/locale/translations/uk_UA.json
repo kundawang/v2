@@ -230,6 +230,7 @@
     "form.feed.label.user_agent": "Назначити User Agent",
     "form.feed.label.webhook_url": "Перевизначити URL вебхука",
     "form.import.label.file": "Файл OPML",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL-адреса",
     "form.integration.archiveorg_activate": "Надсилати записи у archive.org",
     "form.integration.apprise_activate": "Надсилати записи у Apprise",

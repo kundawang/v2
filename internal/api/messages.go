@@ -59,6 +59,27 @@ type feedCreationResponse struct {
 
 type importFeedsResponse struct {
 	Message string `json:"message"`
+
+	// Atomic is true when the import ran in the all-or-nothing transaction
+	// mode. The counters below are only populated for atomic imports.
+	Atomic bool `json:"atomic,omitempty"`
+
+	// Total is the number of subscription outlines parsed from the OPML.
+	Total int `json:"total,omitempty"`
+
+	// CreatedFeeds is the number of feeds created by the import.
+	CreatedFeeds int `json:"created_feeds,omitempty"`
+
+	// SkippedFeeds is the number of subscriptions skipped because the feed
+	// URL already existed for the user.
+	SkippedFeeds int `json:"skipped_feeds,omitempty"`
+
+	// DuplicateURLs is the number of repeated feed URLs de-duplicated
+	// within the same OPML document.
+	DuplicateURLs int `json:"duplicate_urls,omitempty"`
+
+	// CreatedCategories is the number of categories created by the import.
+	CreatedCategories int `json:"created_categories,omitempty"`
 }
 
 type versionResponse struct {

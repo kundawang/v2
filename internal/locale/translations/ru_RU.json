@@ -230,6 +230,7 @@
     "form.feed.label.user_agent": "Переопределить User-Agent по умолчанию",
     "form.feed.label.webhook_url": "Переопределить URL вебхука",
     "form.import.label.file": "OPML файл",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "Ссылка",
     "form.integration.archiveorg_activate": "Отправить статьи в archive.org",
     "form.integration.apprise_activate": "Отправить статьи в Apprise",

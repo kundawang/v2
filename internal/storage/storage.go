@@ -6,6 +6,7 @@ package storage // import "miniflux.app/v2/internal/storage"
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 )
 
@@ -14,9 +15,36 @@ type Storage struct {
 	db *sql.DB
 }
 
+// rowQueryExecutor is satisfied by both *sql.DB and *sql.Tx, so the same
+// query helpers can run inside or outside a transaction.
+type rowQueryExecutor interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 // NewStorage returns a new Storage.
 func NewStorage(db *sql.DB) *Storage {
 	return &Storage{db}
+}
+
+// WithTransaction runs fn inside a database transaction and commits it when
+// fn returns nil. A non-nil error (or a failed commit) rolls the transaction
+// back and is returned to the caller.
+func (s *Storage) WithTransaction(fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: unable to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: unable to commit transaction: %w", err)
+	}
+
+	return nil
 }
 
 // DatabaseVersion returns the version of the database which is in use.

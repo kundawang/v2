@@ -224,6 +224,7 @@
     "form.feed.label.user_agent": "Ghi đè User Agent mặc định",
     "form.feed.label.webhook_url": "Ghi đè URL webhook",
     "form.import.label.file": "Tệp OPML",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL",
     "form.integration.archiveorg_activate": "Gửi bài viết tới archive.org",
     "form.integration.apprise_activate": "Gửi bài viết tới Apprise",

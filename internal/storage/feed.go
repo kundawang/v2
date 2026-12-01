@@ -76,6 +76,22 @@ func (s *Storage) FeedURLExists(userID int64, feedURL string) bool {
 	return result
 }
 
+// FeedURLExistsTx is the transaction-aware version of FeedURLExists. Unlike
+// FeedURLExists it propagates query failures instead of silently returning
+// false, so callers running an atomic import can abort the transaction.
+func (s *Storage) FeedURLExistsTx(tx *sql.Tx, userID int64, feedURL string) (bool, error) {
+	return feedURLExists(tx, userID, feedURL)
+}
+
+func feedURLExists(q rowQueryExecutor, userID int64, feedURL string) (bool, error) {
+	var result bool
+	query := `SELECT true FROM feeds WHERE user_id=$1 AND feed_url=$2 LIMIT 1`
+	if err := q.QueryRow(query, userID, feedURL).Scan(&result); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf(`store: unable to check if feed URL %q exists for user ID %d: %w`, feedURL, userID, err)
+	}
+	return result, nil
+}
+
 // AnotherFeedURLExists returns true if another feed with the same URL exists for the user.
 func (s *Storage) AnotherFeedURLExists(userID, feedID int64, feedURL string) bool {
 	var result bool
@@ -222,8 +238,8 @@ func (s *Storage) FeedByID(userID, feedID int64) (*model.Feed, error) {
 }
 
 // CreateFeed creates a new feed.
-func (s *Storage) CreateFeed(feed *model.Feed) error {
-	sql := `
+// insertFeedSQL inserts a feed row and returns its new ID.
+const insertFeedSQL = `
 		INSERT INTO feeds (
 			feed_url,
 			site_url,
@@ -260,11 +276,17 @@ func (s *Storage) CreateFeed(feed *model.Feed) error {
 		)
 		VALUES
 			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
+	`
+
+// insertFeedReturningClause appends the RETURNING clause to insertFeedSQL.
+const insertFeedReturningClause = `
 		RETURNING
 			id
 	`
-	err := s.db.QueryRow(
-		sql,
+
+// insertFeedArgs returns the positional arguments for insertFeedSQL.
+func insertFeedArgs(feed *model.Feed) []any {
+	return []any{
 		feed.FeedURL,
 		feed.SiteURL,
 		feed.Title,
@@ -297,9 +319,43 @@ func (s *Storage) CreateFeed(feed *model.Feed) error {
 		feed.ProxyURL,
 		feed.IgnoreEntryUpdates,
 		feed.Language,
-	).Scan(&feed.ID)
-	if err != nil {
+	}
+}
+
+// insertFeedRow executes the feed insert against q (a pool or a transaction)
+// and stores the generated ID in feed.ID.
+func insertFeedRow(q rowQueryExecutor, feed *model.Feed) error {
+	query := insertFeedSQL + insertFeedReturningClause
+	if err := q.QueryRow(query, insertFeedArgs(feed)...).Scan(&feed.ID); err != nil {
 		return fmt.Errorf(`store: unable to create feed %q: %v`, feed.FeedURL, err)
+	}
+	return nil
+}
+
+// CreateFeedTx inserts a feed inside the given transaction. It is used by the
+// atomic OPML import, which never carries pre-fetched entries. The insert uses
+// ON CONFLICT on the (user_id, feed_url) unique constraint so that a
+// concurrent import that already created the same feed makes this call report
+// created=false instead of raising a unique violation and aborting the
+// surrounding transaction.
+func (s *Storage) CreateFeedTx(tx *sql.Tx, feed *model.Feed) (created bool, err error) {
+	// ON CONFLICT must precede RETURNING in the INSERT statement.
+	query := insertFeedSQL + `
+		ON CONFLICT (user_id, feed_url) DO NOTHING
+	` + insertFeedReturningClause
+	err = tx.QueryRow(query, insertFeedArgs(feed)...).Scan(&feed.ID)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, fmt.Errorf(`store: unable to create feed %q: %w`, feed.FeedURL, err)
+}
+
+func (s *Storage) CreateFeed(feed *model.Feed) error {
+	if err := insertFeedRow(s.db, feed); err != nil {
+		return err
 	}
 
 	for _, entry := range feed.Entries {

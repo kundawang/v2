@@ -224,6 +224,7 @@
     "form.feed.label.user_agent": "기본 User Agent 덮어쓰기",
     "form.feed.label.webhook_url": "Webhook URL 덮어쓰기",
     "form.import.label.file": "OPML 파일",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL",
     "form.integration.archiveorg_activate": "게시물을 archive.org로 푸시",
     "form.integration.apprise_activate": "게시물을 Apprise로 전송",

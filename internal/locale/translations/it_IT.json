@@ -227,6 +227,7 @@
     "form.feed.label.user_agent": "Usa user agent personalizzato",
     "form.feed.label.webhook_url": "Sovrascrivi l'URL del webhook",
     "form.import.label.file": "File OPML",
+    "form.import.label.atomic": "Atomic import (all-or-nothing)",
     "form.import.label.url": "URL",
     "form.integration.archiveorg_activate": "Invia le voci ad archive.org",
     "form.integration.apprise_activate": "Invia le voci ad Apprise",
